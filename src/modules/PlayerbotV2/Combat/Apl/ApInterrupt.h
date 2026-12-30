@@ -36,8 +36,10 @@
 #include "ObjectMgr.h"
 #include "Player.h"                  // EQUIPMENT_SLOT_OFFHAND
 #include "Services.h"
+#include "Threading/SnapshotPublisher.h"
 #include "Util/ConfigReader.h"       // Playerbot.Behavior.PurgeDuty
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 #include "SharedDefines.h"
 #include "SpellInfo.h"
@@ -143,12 +145,10 @@ inline float Dist(BotSnapshotView const& s, NearbyUnit const& u)
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-// Melee kicks: the victim the bot is swinging at is in reach by definition
-// (large bosses sit beyond 5y centre to centre); another mob within 5y plus a
-// little body radius. False when the ability cannot affect the unit (Affects).
+// Planning and execution use the same spell reach and line of sight.
 inline bool InRange(BotSnapshotView const& s, Ability const& a, NearbyUnit const& u)
 {
-    if (!Affects(a, u)) return false;
+    if (!u.in_los || !Affects(a, u)) return false;
     // The real spell range to this unit's reach (the Shield Bash / Pummel the
     // old "victim is in reach by definition" shortcut sent at a victim the
     // tank had not reached yet: live MC 2026-10-07 OUT_OF_RANGE x11 / API_BEYOND_RANGE).
@@ -183,9 +183,11 @@ struct Choice
 
 inline NearbyUnit const* FindEnemy(BotSnapshotView const& s, ObjectGuid g)
 {
-    for (NearbyUnit const& u : s.attackers())
-        if (u.guid == g) return &u;
+    // Only the nearby scan records LOS. An attacker row defaults to true
+    // and must not override an observed obstruction.
     for (NearbyUnit const& u : s.nearby_enemies())
+        if (u.guid == g) return &u;
+    for (NearbyUnit const& u : s.attackers())
         if (u.guid == g) return &u;
     return nullptr;
 }
@@ -204,21 +206,32 @@ inline Choice Pick(BotSnapshotView const& s, Ability const& a)
     // 1. The mob the plan gave this bot.
     if (!po.interrupt_target.IsEmpty())
         if (NearbyUnit const* u = FindEnemy(s, po.interrupt_target))
-            if (Casting(*u) && InRange(s, a, *u)
-                && s.interrupt_window_open(u->cast_remaining.count(), po.interrupt_target_rank))
-                return { u, po.interrupt_target_rank };
+            if (Casting(*u) && InRange(s, a, *u))
+            {
+                auto const remaining = u->cast_remaining.count();
+                if (s.interrupt_window_open(remaining, po.interrupt_target_rank))
+                    return { u, po.interrupt_target_rank };
+                // Save the primary's cooldown while its cast is still too
+                // early. Below the landing floor another cast can still be saved.
+                if (po.interrupt_target_rank == 0 && remaining >= 350)
+                    return {};
+            }
     // A mob assigned to another interrupter: this bot is only a late backup.
     auto rank_for = [&](NearbyUnit const& u) -> uint8
     {
+        // The same target can also be our attacker or victim. Its assigned
+        // backup must wait even when it has the first global rotation slot.
+        if (po.interrupt_target == u.guid) return po.interrupt_target_rank;
         return po.interrupt_claimed_by_other(u.guid) ? std::max<uint8>(po.interrupt_rank, 2) : po.interrupt_rank;
     };
     // 2. Attackers under the interrupt_rank window.
-    if (NearbyUnit const* u = s.interruptible_caster())
-        if (Casting(*u) && InRange(s, a, *u) && s.interrupt_window_open(u->cast_remaining.count(), rank_for(*u)))
+    if (NearbyUnit const* attacker = s.interruptible_caster())
+        if (NearbyUnit const* u = FindEnemy(s, attacker->guid); u && Casting(*u) && InRange(s, a, *u)
+            && s.interrupt_window_open(u->cast_remaining.count(), rank_for(*u)))
             return { u, rank_for(*u) };
     // 3. Any group-engaged caster in range, own victim first.
-    if (NearbyUnit const* v = s.victim_info())
-        if (Casting(*v) && EngagedWithGroup(*v) && InRange(s, a, *v)
+    if (!s.victim().IsEmpty())
+        if (NearbyUnit const* v = FindEnemy(s, s.victim()); v && Casting(*v) && EngagedWithGroup(*v) && InRange(s, a, *v)
             && s.interrupt_window_open(v->cast_remaining.count(), rank_for(*v)))
             return { v, rank_for(*v) };
     for (NearbyUnit const& u : s.nearby_enemies())
@@ -260,8 +273,8 @@ inline void Cast(ApPredicateContext const& ctx, BotIntentEmitter& e, uint32 spel
 
 // ---- Purge duty (the owner: ike3 DecideRaidCast purge election) ----
 // Strips Magic buffs from an elite / boss engaged with a dungeon / raid
-// group. One bot at a time: every bot computes the same election from the
-// group snapshot - bot shamans with Purge first, then bot priests with
+// group. Elect one ready bot per target from published snapshots, using
+// bot shamans with Purge first, then bot priests with
 // Dispel Magic; non-healers before healers; guid order inside each. A healer
 // yields (is not elected) while any member is under kEmergencyPct. Hunter
 // Tranquilizing Shot (Enrage / Frenzy) has its own order (PlanTranq), and
@@ -276,56 +289,76 @@ constexpr int32  kEmergencyPct = 45;
 constexpr int32  kMinManaPct   = 40;
 constexpr int32  kMinBuffAgeMs = 1500;  // let the cast that applied it finish
 constexpr uint32 kCooldownMs   = 3000;  // per bot: one strip, then look again
+constexpr uint32 kClaimMs      = 1500;  // allow the instant cast to reach the next snapshots
 
 inline uint32 Spell(BotSnapshotView const& s)
 {
-    if (s.cls() == CLASS_SHAMAN && s.knows_spell(PURGE))        return PURGE;
+    if (s.cls() == CLASS_SHAMAN && s.knows_spell(PURGE) && !s.has_aura(2645)) return PURGE;   // Ghost Wolf
     // Shadowform blocks the Holy school: Dispel Magic cannot be cast in it.
     if (s.cls() == CLASS_PRIEST && s.knows_spell(DISPEL_MAGIC) && !s.has_aura(15473)) return DISPEL_MAGIC;
     return 0;
 }
 
-template <typename F>
-inline auto WithLast(F&& f)
+// All callers and translation units share the same state. Keep a single
+// recent job per bot: the retry interval always outlasts the target claim.
+struct Attempt
 {
-    static std::mutex mu;
-    static std::unordered_map<uint64, uint32> last;
-    std::lock_guard<std::mutex> lock(mu);
-    return f(last);
+    uint32 time;
+    ObjectGuid target;
+    uint32 aura;
+    uint32 instance;
+    bool declined;
+};
+
+struct History
+{
+    std::mutex mutex;
+    std::unordered_map<uint64, Attempt> last;
+};
+
+inline History& Attempts()
+{
+    static History history;
+    return history;
 }
 
-inline bool Elected(BotSnapshotView const& s, GroupSnapshotView const& g)
+// Workers can see snapshots in either order across a tick boundary. Only
+// tolerate small future skew, so records older than half a timer wrap expire.
+inline bool Recent(uint32 now, uint32 then, uint32 duration)
 {
-    auto const* mems = g.members();
-    if (!mems) return false;
-    bool emergency = false;
-    for (GroupMemberSummary const& m : *mems)
-        if (m.online && m.is_alive && m.max_hp > 0 && m.map_id == s.map_id() && m.hp_pct() < kEmergencyPct)
-            { emergency = true; break; }
-    struct Cand { uint8 healer; uint8 cls_order; uint64 low; };
-    std::vector<Cand> cands;
-    bool self_seen = false;
-    for (GroupMemberSummary const& m : *mems)
+    return now - then < duration || then - now < kCooldownMs;
+}
+
+inline bool ReadyNow(BotSnapshotView const& s)
+{
+    PveOrder const& po = s.raw().pve_order;
+    if (!po.active || !s.is_in_instance() || !s.is_alive() || !s.in_combat() || s.in_battleground() ||
+        s.is_casting() || s.is_mounted() || !s.can_cast() || s.is_feared() || s.is_confused())
+        return false;
+    RaidOrder const& raid = s.raw().raid_order;
+    if (raid.active && (raid.move || raid.hold_rotation || raid.hold_melee || raid.cast_kind != RaidOrder::CastKind::None ||
+        raid.charm_hold || raid.charm_spell || !raid.charm_attack.IsEmpty() || !raid.use_object.IsEmpty()))
+        return false;
+    if (raid.active && !raid.prepull)
     {
-        if (m.guid == s.guid()) self_seen = true;
-        if (!m.online || !m.is_alive || !m.is_bot || m.map_id != s.map_id()) continue;
-        const bool shaman = m.cls == CLASS_SHAMAN && m.level >= 12;
-        const bool priest = m.cls == CLASS_PRIEST && m.level >= 18;
-        if (!shaman && !priest) continue;
-        const bool healer = m.role == Role::Healer || (m.guid == s.guid() && IsHealer(s));
-        if (healer && emergency) continue;
-        cands.push_back({ uint8(healer ? 1 : 0), uint8(shaman ? 0 : 1), m.guid.GetCounter() });
+        // DispatchRaidOrder consumes these ticks before the rotation runs.
+        ObjectGuid const victim = s.victim();
+        if (raid.script_owns && (raid.script_focus.IsEmpty() || !raid.hold_target.IsEmpty() ||
+            raid.forbids(raid.script_focus) || victim != raid.script_focus))
+            return false;
+        if (raid.forbids(victim) || (!raid.hold_target.IsEmpty() && (victim == raid.hold_target || victim.IsEmpty())))
+            return false;
     }
-    if (!self_seen && (s.cls() == CLASS_SHAMAN || s.cls() == CLASS_PRIEST) && !(IsHealer(s) && emergency))
-        cands.push_back({ uint8(IsHealer(s) ? 1 : 0), uint8(s.cls() == CLASS_SHAMAN ? 0 : 1), s.guid().GetCounter() });
-    if (cands.empty()) return false;
-    auto const best = std::min_element(cands.begin(), cands.end(), [](Cand const& a, Cand const& b)
+    uint32 const spell = Spell(s);
+    if (!spell || s.max_power(POWER_MANA) <= 0 || s.power_pct(POWER_MANA) < kMinManaPct || !s.is_ready(spell))
+        return false;
+    if (!po.interrupt_target.IsEmpty())
     {
-        if (a.healer != b.healer) return a.healer < b.healer;
-        if (a.cls_order != b.cls_order) return a.cls_order < b.cls_order;
-        return a.low < b.low;
-    });
-    return best->low == s.guid().GetCounter();
+        Ability const kick = ClassicAbility(s);
+        if (Ready(s, kick) && Pick(s, kick).unit)
+            return false;
+    }
+    return true;
 }
 
 inline NearbyUnit const* Target(BotSnapshotView const& s)
@@ -346,35 +379,114 @@ inline NearbyUnit const* Target(BotSnapshotView const& s)
     return best;
 }
 
-inline bool Should(ApPredicateContext const& ctx)
+inline NearbyUnit const* Select(ApPredicateContext const& ctx, bool reserve)
 {
     BotSnapshotView const& s = ctx.bot;
-    if (!Services::Config().behavior_purge_duty() || !s.in_combat() || s.in_battleground() || s.is_casting() || s.is_mounted())
-        return false;
-    PveOrder const& po = s.raw().pve_order;
-    if (!po.active || !s.is_in_instance()) return false;
-    const uint32 spell = Spell(s);
-    if (!spell || !s.is_ready(spell)) return false;
-    if (s.max_power(POWER_MANA) <= 0 || s.power_pct(POWER_MANA) < kMinManaPct) return false;
-    const uint32 now = s.published_at_ms();
-    if (WithLast([&](auto& last)
+    auto const* members = ctx.group.members();
+    if (!members || !Services::Config().behavior_purge_duty() || !ReadyNow(s))
+        return nullptr;
+    NearbyUnit const* target = Target(s);
+    if (!target) return nullptr;
+
+    auto eligible = [&](GroupMemberSummary const& m)
+    {
+        return m.online && m.is_alive && m.is_bot && m.map_id == s.map_id() &&
+            ((m.cls == CLASS_SHAMAN && m.level >= 12) || (m.cls == CLASS_PRIEST && m.level >= 18));
+    };
+    bool emergency = false;
+    bool healer = IsHealer(s);
+    for (GroupMemberSummary const& m : *members)
+    {
+        if (m.online && m.is_alive && m.max_hp > 0 && m.map_id == s.map_id() && m.hp_pct() < kEmergencyPct)
+            emergency = true;
+        if (m.guid == s.guid())
         {
-            auto it = last.find(s.guid().GetCounter());
-            return it != last.end() && now - it->second < kCooldownMs;
-        }))
-        return false;
-    if (!Target(s)) return false;
-    return Elected(s, ctx.group);
+            if (!eligible(m)) return nullptr;
+            healer = healer || m.role == Role::Healer;
+        }
+    }
+    if (healer && emergency) return nullptr;
+
+    uint64 const me = s.guid().GetCounter();
+    uint32 const now = s.published_at_ms();
+    uint32 const instance = s.raw().position.instance_id;
+    auto const rank = std::make_tuple(healer, s.cls() != CLASS_SHAMAN, me);
+    // Snapshot fetches and spell checks stay outside the history lock. Only
+    // higher-ranked bots competing for this same job can block us. Raid orders
+    // have their own election and can name a lower-ranked bot for this purge.
+    std::vector<std::pair<uint64, uint32>> ahead;
+    for (GroupMemberSummary const& m : *members)
+    {
+        if (m.guid == s.guid() || !eligible(m)) continue;
+        uint64 const low = m.guid.GetCounter();
+        if (!s.raw().raid_order.active && std::make_tuple(m.role == Role::Healer, m.cls != CLASS_SHAMAN, low) >= rank)
+            continue;
+        auto peer = Services::Snapshots().latest(low);
+        if (!peer || peer->position.instance_id != instance) continue;
+        BotSnapshotView const other(*peer);
+        if (other.guid() != m.guid || other.group_guid() != s.group_guid() || other.map_id() != s.map_id() ||
+            !Recent(now, other.published_at_ms(), kCooldownMs))
+            continue;
+        RaidOrder const& raid = peer->raid_order;
+        if (raid.active && raid.cast_kind == RaidOrder::CastKind::Purge && raid.cast_target == target->guid)
+            return nullptr;
+        bool const peerHealer = m.role == Role::Healer || IsHealer(other);
+        if ((peerHealer && emergency) || std::make_tuple(peerHealer, other.cls() != CLASS_SHAMAN, low) >= rank ||
+            !ReadyNow(other))
+            continue;
+        NearbyUnit const* choice = Target(other);
+        if (choice && choice->guid == target->guid && choice->magic_buff_spell == target->magic_buff_spell)
+            ahead.emplace_back(low, other.published_at_ms());
+    }
+
+    History& h = Attempts();
+    std::lock_guard<std::mutex> lock(h.mutex);
+    auto cooling = [&](uint64 bot, uint32 stamp)
+    {
+        auto const it = h.last.find(bot);
+        if (it == h.last.end()) return false;
+        // An emitter refusal only excludes the snapshot on which it failed.
+        // A worker with a slightly older snapshot must respect a newer claim.
+        return it->second.declined ? stamp == it->second.time : Recent(stamp, it->second.time, kCooldownMs);
+    };
+    if (cooling(me, now)) return nullptr;
+    for (auto const& [low, stamp] : ahead)
+        if (!cooling(low, stamp)) return nullptr;
+    for (GroupMemberSummary const& m : *members)
+    {
+        auto const it = h.last.find(m.guid.GetCounter());
+        if (it == h.last.end()) continue;
+        Attempt const& a = it->second;
+        if (!a.declined && a.instance == instance && a.target == target->guid && a.aura == target->magic_buff_spell &&
+            Recent(now, a.time, kClaimMs))
+            return nullptr;
+    }
+    if (reserve)
+        h.last[me] = { now, target->guid, target->magic_buff_spell, instance, false };
+    return target;
+}
+
+inline bool Should(ApPredicateContext const& ctx)
+{
+    return Select(ctx, false) != nullptr;
 }
 
 inline void Cast(ApPredicateContext const& ctx, BotIntentEmitter& e)
 {
     BotSnapshotView const& s = ctx.bot;
-    NearbyUnit const* u = Target(s);
-    const uint32 spell = Spell(s);
-    if (!u || !spell || !e.cast(spell, u->guid)) return;
-    const uint32 now = s.published_at_ms();
-    WithLast([&](auto& last) { last[s.guid().GetCounter()] = now; return 0; });
+    NearbyUnit const* u = Select(ctx, true);
+    if (!u) return;
+    uint32 const spell = Spell(s);
+    uint32 const now = s.published_at_ms();
+    if (!e.cast(spell, u->guid))
+    {
+        History& h = Attempts();
+        std::lock_guard<std::mutex> lock(h.mutex);
+        auto it = h.last.find(s.guid().GetCounter());
+        if (it != h.last.end() && it->second.time == now)
+            it->second.declined = true;
+        return;
+    }
     if (s.is_in_raid() && RaidLogDue((uint64(s.guid().GetCounter()) << 8) | 35u, now, 3000u))
     {
         CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(u->entry);

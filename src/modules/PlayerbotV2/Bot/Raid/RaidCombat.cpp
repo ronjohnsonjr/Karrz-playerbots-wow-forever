@@ -8,8 +8,6 @@
 #include "../ClassicUpkeep.h"
 #include "../IdleRule.h"
 
-#include <algorithm>
-
 namespace Playerbot::Raid {
 
 namespace {
@@ -38,6 +36,13 @@ bool DispatchRaidOrder(BotAI& ai, BotSnapshotView const& s, BotIntentEmitter& em
     if (!o.active || o.prepull || !s.is_alive())
         return false;
 
+    // A skull can disappear or become unsafe between plans. Stop the auto-attack even
+    // when a move or a dispel claims this tick. An existing cast may itself be a purge.
+    ObjectGuid const victim = s.victim();
+    bool const scriptWait = o.script_owns && o.blocks_attack(o.script_focus);
+    if (scriptWait && !victim.IsEmpty())
+        emit.stop_attack();
+
     // A self aura the encounter says to drop (Blessing of Protection on a tank during Nefarian's paladin call). Instant, so the
     // rest of the tick still runs.
     if (o.cancel_aura)
@@ -64,6 +69,24 @@ bool DispatchRaidOrder(BotAI& ai, BotSnapshotView const& s, BotIntentEmitter& em
             emit.pet_attack(o.charm_attack);
         ai.set_last_rule_fired("raid:charm");
         return true;
+    }
+
+    // The attack guard stops new requests. A pet already swinging needs a recall,
+    // even when its owner has no victim. Passive prevents immediate re-engagement.
+    // A later permitted pet_attack restores aggression. Do not consume the owner's tick.
+    if (s.has_pet())
+    {
+        auto const key = s.pet_guid().GetCounter();
+        ObjectGuid const petVictim = s.pet_victim();
+        if (petVictim.IsEmpty() || !o.blocks_attack(petVictim))
+            ai.clear_action_retry(BotAI::ActionKind::PetRecall, key);
+        else if (!ai.action_recently_tried(BotAI::ActionKind::PetRecall, key, s.published_at_ms()))
+        {
+            bool const passive = s.pet_react() == 0 || emit.pet_set_react_state(0 /*REACT_PASSIVE*/);
+            bool const follow = emit.pet_set_command_state(1 /*COMMAND_FOLLOW*/);
+            if (passive && follow)
+                ai.note_action_retry(BotAI::ActionKind::PetRecall, key, s.published_at_ms());
+        }
     }
 
     // 1. Hazards first: leaving Inferno / Living Bomb range / a breath corridor beats everything else.
@@ -125,11 +148,18 @@ bool DispatchRaidOrder(BotAI& ai, BotSnapshotView const& s, BotIntentEmitter& em
         }
     }
 
-    // 3. Tank-first hold: no damage on that enemy until the tank has a threat lead (the brain bounds the wait).
-    ObjectGuid const held = o.hold_target;
-    if (!held.IsEmpty() && (s.victim() == held || s.victim().IsEmpty()))
+    // 3. A scripted wait owns even a targetless tick. Falling through lets the generic pickers restart the attack.
+    if (scriptWait)
     {
-        if (s.victim() == held)
+        ai.set_last_rule_fired("raid:script_wait");
+        return true;
+    }
+
+    // Tank-first hold: no damage on that enemy until the tank has a threat lead (the brain bounds the wait).
+    ObjectGuid const held = o.hold_target;
+    if (!held.IsEmpty() && (victim == held || victim.IsEmpty()))
+    {
+        if (victim == held)
             emit.stop_attack();
         ai.set_last_rule_fired("raid:threat_hold");
         return true;
@@ -137,52 +167,32 @@ bool DispatchRaidOrder(BotAI& ai, BotSnapshotView const& s, BotIntentEmitter& em
 
     // 3b. A boss fight script owns this DPS bot's target (RaidFightScript.h): during its start wait nothing is attacked, afterwards the one
     //     enemy the script names, whatever the bot was on. The skull / kill-focus pickers in the combat state stand down for it.
-    if (o.script_names_target())
+    if (o.script_names_target() && victim != o.script_focus)
     {
-        if (!held.IsEmpty())
+        if (emit.start_attack(o.script_focus))
+            ai.set_last_rule_fired("raid:script_focus");
+        else
         {
-            if (!s.victim().IsEmpty())
+            if (o.forbids(victim))
                 emit.stop_attack();
             ai.set_last_rule_fired("raid:script_wait");
-            return true;
         }
-        if (s.victim() != o.script_focus && emit.start_attack(o.script_focus))
-        {
-            ai.set_last_rule_fired("raid:script_focus");
-            return true;
-        }
+        return true;
     }
 
     // 4. Never-target / crowd-controlled / reflecting enemies, and the swap enemy for a debuffed tank.
-    ObjectGuid const victim = s.victim();
-    bool const forbidden = !victim.IsEmpty() &&
-        std::find(o.forbidden_targets.begin(), o.forbidden_targets.end(), victim) != o.forbidden_targets.end();
-    // An idle DPS bot picks up the fallback too, unless its owner told it to stay.
-    bool const idleDps = victim.IsEmpty() && !o.fallback_target.IsEmpty() && !ai.holding_position(s.published_at_ms());
-    // An idle tank (its enemy is airborne or dead) takes the brain's ground target.
-    bool const idleTank = victim.IsEmpty() && o.fallback_target.IsEmpty() && !o.tank_fallback_target.IsEmpty() && !ai.holding_position(s.published_at_ms());
-    if (idleTank && emit.start_attack(o.tank_fallback_target))
+    bool const forbidden = o.forbids(victim);
+    if (forbidden || (victim.IsEmpty() && !ai.holding_position(s.published_at_ms())))
     {
-        ai.set_last_rule_fired("raid:switch_target");
-        return true;
-    }
-    if (forbidden || idleDps)
-    {
-        if (!o.fallback_target.IsEmpty() && o.fallback_target != victim)
+        // A later rule can invalidate an earlier choice. Check both fallback destinations independently.
+        auto const tryTarget = [&](ObjectGuid const& target)
         {
-            if (emit.start_attack(o.fallback_target))
-            {
-                ai.set_last_rule_fired("raid:switch_target");
-                return true;
-            }
-        }
-        if (forbidden && !o.tank_fallback_target.IsEmpty() && o.tank_fallback_target != victim && o.tank_fallback_target != o.fallback_target)
+            return !target.IsEmpty() && !o.forbids(target) && emit.start_attack(target);
+        };
+        if (tryTarget(o.fallback_target) || (o.tank_fallback_target != o.fallback_target && tryTarget(o.tank_fallback_target)))
         {
-            if (emit.start_attack(o.tank_fallback_target))
-            {
-                ai.set_last_rule_fired("raid:switch_target");
-                return true;
-            }
+            ai.set_last_rule_fired("raid:switch_target");
+            return true;
         }
         if (forbidden)
         {
@@ -193,7 +203,7 @@ bool DispatchRaidOrder(BotAI& ai, BotSnapshotView const& s, BotIntentEmitter& em
     }
 
     // 5. Melee soak (Patchwerk): stay on the soak enemy whatever the rotation would pick.
-    if (!o.attack_target.IsEmpty() && victim != o.attack_target)
+    if (!o.attack_target.IsEmpty() && victim != o.attack_target && !o.forbids(o.attack_target))
         if (emit.start_attack(o.attack_target))
         {
             ai.set_last_rule_fired("raid:soak");

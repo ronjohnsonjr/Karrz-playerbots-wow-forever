@@ -3131,12 +3131,12 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
         char const* tail = parsed.tail.c_str();
         if (parsed.tail == "pause")
         {
-            ai->set_dungeon_run_mode(BotAI::DungeonRunMode::Paused);
+            ai->command_dungeon_run(BotAI::DungeonRunMode::Paused, bot->GetMapId(), bot->GetInstanceId(), GameTime::GetGameTimeMS());
             Push(bot, WhisperIntent{sender->GetName(), "Run: paused."});
         }
         else if (parsed.tail == "stop" || parsed.tail == "off")
         {
-            ai->set_dungeon_run_mode(BotAI::DungeonRunMode::Off);
+            ai->command_dungeon_run(BotAI::DungeonRunMode::Off, bot->GetMapId(), bot->GetInstanceId(), GameTime::GetGameTimeMS());
             Push(bot, WhisperIntent{sender->GetName(), "Run: stopped."});
         }
         else if (parsed.tail.rfind("loop", 0) == 0)
@@ -3156,7 +3156,7 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
         }
         else
         {
-            ai->set_dungeon_run_mode(BotAI::DungeonRunMode::Active);
+            ai->command_dungeon_run(BotAI::DungeonRunMode::Active, bot->GetMapId(), bot->GetInstanceId(), GameTime::GetGameTimeMS());
             ai->release_owner_lead();
             Push(bot, WhisperIntent{sender->GetName(),
                 fmt::format("Run: active (tail='{}').", tail)});
@@ -3168,7 +3168,7 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
     {
         if (BotAI* ai = Services::Registry().ai(bot->GetGUID().GetCounter()))
         {
-            ai->set_dungeon_run_mode(BotAI::DungeonRunMode::Off);
+            ai->command_dungeon_run(BotAI::DungeonRunMode::Off, bot->GetMapId(), bot->GetInstanceId(), GameTime::GetGameTimeMS());
             ai->set_bg_run_mode(BotAI::BgRunMode::Off);
             Push(bot, WhisperIntent{sender->GetName(),
                 "Squadstop: dungeon-run + bg-run off."});

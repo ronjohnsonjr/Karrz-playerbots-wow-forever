@@ -70,6 +70,7 @@
 #include "Bot/ClassicHealScope.h"
 #include "Bot/ClassicHealCover.h"
 #include "HealClaimStore.h"
+#include "HealAuraClaims.h"
 #include "Group/GroupSnapshot.h"
 #include "Services.h"
 #include "Log.h"
@@ -166,17 +167,29 @@ struct HealTiming
     uint32     need_ms = 0;       // raid healer: last time its assignment needed healing (RaidHealerMayDamage)
     uint32     need_eval_ms = 0;  // ... and the last time that was checked
     uint32     pick_logged_ms = 0; // last NoteRaidPick line
-    uint64     dispel_key = 0;     // last assigned dispel cast (member + debuff type) ...
-    uint32     dispel_ms = 0;      // ... and when (published_at_ms clock)
+    std::unordered_map<uint64, uint32> dispels; // last cast per member and debuff type, on the published_at_ms clock
 };
+
+// A static inside WithHealTiming would give each callback type its own
+// private history. The cancel and dispel readers must see the writers.
+struct HealTimingBook
+{
+    std::mutex mu;
+    std::unordered_map<uint64, HealTiming> timing;
+};
+
+inline HealTimingBook& HealTimings()
+{
+    static HealTimingBook book;
+    return book;
+}
 
 template <typename F>
 auto WithHealTiming(BotSnapshotView const& s, F&& f)
 {
-    static std::mutex mu;
-    static std::unordered_map<uint64, HealTiming> timing;
-    std::lock_guard<std::mutex> lock(mu);
-    return f(timing[s.guid().GetCounter()]);
+    HealTimingBook& book = HealTimings();
+    std::lock_guard<std::mutex> lock(book.mu);
+    return f(book.timing[s.guid().GetCounter()]);
 }
 
 inline void NoteHealCancel(BotSnapshotView const& s, ObjectGuid target)
@@ -191,7 +204,7 @@ inline bool InCancelLockout(BotSnapshotView const& s, ObjectGuid target = Object
     uint32 const now = s.published_at_ms();
     return WithHealTiming(s, [&](HealTiming& t)
     {
-        if (!t.cancel_ms || now - t.cancel_ms >= kCancelLockoutMs) return false;
+        if (t.cancel_target.IsEmpty() || now - t.cancel_ms >= kCancelLockoutMs) return false;
         return target.IsEmpty() || t.cancel_target == target;
     });
 }
@@ -833,105 +846,46 @@ inline bool HotAllowed(BotSnapshotView const& s, GroupSnapshotView const& g, Obj
     return !RaidLowManaHold(s, full);
 }
 
-// HoT claims (raid healing): Renew / Rejuvenation another healer cast on the
-// same patient moments ago. A bot only sees its own HoT as an aura it can
-// test cheaply (the group snapshot tracks raid buffs, not HoTs), so seven
-// healers each saw "no HoT of mine on the tank" and all rolled one: seven
-// stacked Renews for one hurt member (mckill 2026-10-06, mana 44% average on
-// a 113 s kill). The claim lasts kHotClaimMs per (patient, HoT chain); the
-// claimant itself is never blocked by its own claim (its aura check rules).
-constexpr uint32 kHotClaimMs = 11000;   // Rejuvenation lasts 12 s, Renew 15 s: a claim of 8 s let a second healer roll over the first's with 4 s left
-
-template <typename F>
-auto WithHotClaims(F&& f)
+// Check claims while choosing a spell, then check again under the same
+// lock as the enqueue. A tank can carry one HoT of each kind. The caster
+// checks its own auras separately, so it can refresh its own HoT.
+inline uint32 HotFamily(uint32 spell)
 {
-    struct Claim { uint64 caster; uint32 ms; };
-    static std::mutex mu;
-    static std::unordered_map<uint64, Claim> claims;
-    std::lock_guard<std::mutex> lock(mu);
-    return f(claims);
+    uint32 const root = SpellFamily::Root(spell);
+    return root ? root : spell;
 }
 
-inline uint64 HotClaimKey(ObjectGuid target, uint32 spell)
-{
-    uint32 const chain = SpellFamily::Root(spell);
-    return (uint64(target.GetCounter()) << 24) ^ uint64(chain ? chain : spell);
-}
-
-// The claim of any HoT kind on `target` (Renew, Rejuvenation, Regrowth's tail ...): one per patient, whatever the spell.
-inline uint64 HotAnyClaimKey(ObjectGuid target)
-{
-    return (uint64(target.GetCounter()) << 24) ^ 0xFFFFFFull;
-}
-
-// Another healer's HoT of `spell`'s chain is already on (or on its way to) `target`; for a member that is not a tank, a HoT of any
-// other kind counts too (playtest, live MC 2026-10-10: a Life Tapping warlock carried a Renew, a Rejuvenation and a Regrowth at once,
-// three healers' mana for one member). The tanks keep one HoT of each kind: their healers stack them on purpose.
 inline bool HotClaimedByOther(BotSnapshotView const& s, GroupSnapshotView const& g, ObjectGuid target, uint32 spell)
 {
     if (!RaidHealing(s) || !HealClaimsOn() || target.IsEmpty())
         return false;
-    uint32 const now = s.published_at_ms();
-    uint64 const self = s.guid().GetCounter();
-    uint64 const key = HotClaimKey(target, spell);
-    uint64 const any_key = HotAnyClaimKey(target);
-    bool const tank = PatientFor(s, g, target).tank;
-    return WithHotClaims([&](auto& claims)
-    {
-        auto const fresh = [&](uint64 k)
-        {
-            auto const it = claims.find(k);
-            return it != claims.end() && it->second.caster != self && int32(now - it->second.ms) < int32(kHotClaimMs);
-        };
-        return fresh(key) || (!tank && fresh(any_key));
-    });
+    return AuraClaims().ClaimedByOther(s.guid().GetCounter(), target.GetCounter(), HotFamily(spell),
+                                       PatientFor(s, g, target).tank, s.published_at_ms());
 }
 
-inline void NoteHotCast(BotSnapshotView const& s, ObjectGuid target, uint32 spell)
-{
-    if (!RaidHealing(s) || !HealClaimsOn() || target.IsEmpty())
-        return;
-    uint32 const now = s.published_at_ms();
-    uint64 const key = HotClaimKey(target, spell);
-    uint64 const self = s.guid().GetCounter();
-    WithHotClaims([&](auto& claims)
-    {
-        if (claims.size() > 256)
-            for (auto it = claims.begin(); it != claims.end();)
-                it = int32(now - it->second.ms) > int32(kHotClaimMs) ? claims.erase(it) : std::next(it);
-        claims[key] = { self, now };
-        claims[HotAnyClaimKey(target)] = { self, now };
-        return 0;
-    });
-}
-
-// Power Word: Shield claims (ClassicHealCover.h ShieldClaimFresh): the cast time of the last shield any priest started on a patient.
 inline bool ShieldClaimedByOther(BotSnapshotView const& s, ObjectGuid target)
 {
     if (!RaidHealing(s) || !HealClaimsOn() || target.IsEmpty())
         return false;
-    uint32 const now = s.published_at_ms();
-    uint64 const self = s.guid().GetCounter();
-    uint64 const key = (uint64(target.GetCounter()) << 24) ^ 0x5348ull;   // "SH"
-    return WithHotClaims([&](auto& claims)
-    {
-        auto const it = claims.find(key);
-        return it != claims.end() && it->second.caster != self && ShieldClaimFresh(it->second.ms, now);
-    });
+    return AuraClaims().ClaimedByOther(s.guid().GetCounter(), target.GetCounter(), kShieldFamily, false, s.published_at_ms());
 }
 
-inline void NoteShieldCast(BotSnapshotView const& s, ObjectGuid target)
+inline bool EmitHot(BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& e,
+                    ObjectGuid target, uint32 spell)
 {
-    if (!RaidHealing(s) || !HealClaimsOn() || target.IsEmpty())
-        return;
-    uint64 const key = (uint64(target.GetCounter()) << 24) ^ 0x5348ull;
-    uint64 const self = s.guid().GetCounter();
-    uint32 const now = s.published_at_ms();
-    WithHotClaims([&](auto& claims)
-    {
-        claims[key] = { self, now ? now : 1u };
-        return 0;
-    });
+    if (target.IsEmpty()) return false;
+    if (!RaidHealing(s) || !HealClaimsOn()) return e.cast(spell, target);
+    return AuraClaims().TryEmit(s.guid().GetCounter(), target.GetCounter(), HotFamily(spell),
+                                PatientFor(s, g, target).tank, s.published_at_ms(),
+                                [&](uint64 claim) { return e.cast_with_aura_claim(spell, target, claim); });
+}
+
+inline bool EmitShield(BotSnapshotView const& s, BotIntentEmitter& e, ObjectGuid target)
+{
+    if (target.IsEmpty()) return false;
+    if (!RaidHealing(s) || !HealClaimsOn()) return e.cast(kShieldFamily, target);
+    return AuraClaims().TryEmit(s.guid().GetCounter(), target.GetCounter(), kShieldFamily, false,
+                                s.published_at_ms(), [&](uint64 claim) { return e.cast_with_aura_claim(kShieldFamily, target, claim); });
 }
 
 // A HoT on a raid member is worth its mana (ClassicHealCover.h HotWorthCasting).
@@ -1375,7 +1329,11 @@ inline bool DispelRecently(void const* ctx, uint64 key)
 {
     BotSnapshotView const& s = *static_cast<BotSnapshotView const*>(ctx);
     uint32 const now = s.published_at_ms();
-    return WithHealTiming(s, [&](HealTiming& t) { return t.dispel_key == key && t.dispel_ms && now - t.dispel_ms < kDispelRepeatMs; });
+    return WithHealTiming(s, [&](HealTiming const& t)
+    {
+        auto const it = t.dispels.find(key);
+        return it != t.dispels.end() && now - it->second < kDispelRepeatMs;
+    });
 }
 
 inline bool ShouldAssignedDispel(ApPredicateContext const& ctx)
@@ -1389,7 +1347,13 @@ inline void DoAssignedDispel(ApPredicateContext const& ctx, BotIntentEmitter& e)
     Classic::CastPick const d = Classic::PickDispel(ctx.bot, ctx.group, { &DispelRecently, &ctx.bot });
     if (d.spell && e.cast(d.spell, d.target))
     {
-        WithHealTiming(ctx.bot, [&](HealTiming& t) { t.dispel_key = d.key; t.dispel_ms = ctx.bot.published_at_ms(); return 0; });
+        // A second job must not clear the cooldown for the first.
+        WithHealTiming(ctx.bot, [&](HealTiming& t)
+        {
+            uint32 const now = ctx.bot.published_at_ms();
+            std::erase_if(t.dispels, [now](auto const& job) { return now - job.second >= kDispelRepeatMs; });
+            t.dispels[d.key] = now;
+        });
         Classic::NoteRaidSupport(Classic::RaidSupportKind::Dispel, ctx.bot.map_id());
         if (Classic::IsCurseDispelSpell(d.spell))
             Classic::NoteRaidSupport(Classic::RaidSupportKind::Decurse, ctx.bot.map_id());
@@ -1708,12 +1672,11 @@ inline uint32 EmitInstantHealWhileMoving(BotSnapshotView const& s, GroupSnapshot
                 bool const blocked = t == s.guid()
                     ? (s.has_aura(POWER_WORD_SHIELD) || s.has_aura(WEAKENED_SOUL))
                     : (mine_on(POWER_WORD_SHIELD, t) || mine_on(WEAKENED_SOUL, t) || MemberHasDebuff(g, t, WEAKENED_SOUL));
-                if (!blocked)
-                    if (uint32 const sp = cast(POWER_WORD_SHIELD, t))
-                        return sp;
+                if (!blocked && EmitShield(s, e, t))
+                    return POWER_WORD_SHIELD;
             }
             if (p.valid && p.hp_pct <= 85 && ready(RENEW) && !mine_on(RENEW, p.guid))
-                return cast(RENEW, p.guid);
+                return EmitHot(s, g, e, p.guid, RENEW) ? RENEW : 0u;
             return 0;
         }
         case CLASS_DRUID:
@@ -1727,7 +1690,7 @@ inline uint32 EmitInstantHealWhileMoving(BotSnapshotView const& s, GroupSnapshot
                 if (uint32 const sp = cast(SWIFTMEND, p.guid))
                     return sp;
             if (p.hp_pct <= 85 && ready(REJUVENATION) && !mine_on(REJUVENATION, p.guid))
-                return cast(REJUVENATION, p.guid);
+                return EmitHot(s, g, e, p.guid, REJUVENATION) ? REJUVENATION : 0u;
             return 0;
         }
         case CLASS_PALADIN:

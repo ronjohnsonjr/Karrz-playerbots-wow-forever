@@ -203,16 +203,12 @@ inline bool AoeSafeAroundSelf(BotSnapshotView const& s, float radius, bool damag
     return AoeSafe(s, x, y, z, radius, damaging, caster_is_tank, what, school_spell);
 }
 
-// Melee AoE (warrior Cleave, Whirlwind) in a raid group: only two of
-// FindAoeHazard's vetoes apply - a crowd-controlled mob within `radius` (the
-// swing breaks the CC) and, for a non-tank, a tank-held mob the tank has not
-// secured yet against this bot. A mob nobody pulled is not one: a melee AoE
-// reaches a few yards and the bot is already in the pack. Outside raid
-// groups (and in battlegrounds) the rotation's own conditions apply unchanged.
+// Melee AoE must preserve a held or reserved mob in parties as well as raids.
+// Only raids also enforce the non-tank threat check.
 inline bool MeleeAoeSafe(BotSnapshotView const& s, bool raid_group, float radius, bool caster_is_tank, char const* what)
 {
-    if (!raid_group || s.in_battleground()) return true;
-    const bool tanked = ThreatDisciplineApplies(s);
+    if (s.in_battleground() || (!raid_group && !s.is_in_dungeon())) return true;
+    const bool tanked = raid_group && ThreatDisciplineApplies(s);
     const bool me_tank = caster_is_tank || s.group_tank() == s.guid() || s.raw().group.my_role == Role::Tank;
     float cx, cy, cz; s.position(cx, cy, cz);
     const float r2 = radius * radius;

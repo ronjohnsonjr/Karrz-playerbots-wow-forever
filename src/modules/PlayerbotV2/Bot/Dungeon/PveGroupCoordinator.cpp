@@ -575,7 +575,7 @@ void PveGroupCoordinator::Update(uint32 now_ms)
         // and the hunter tranq order. See PlanInterrupts / PlanTranq.
         // The Felhunter duty goes first: it is pet choice, not live state.
         PlanFelhunters(bkey, mem, snaps, plan);
-        PlanInterrupts(bkey, mem, snaps, plan);
+        PlanInterrupts(bkey, advice, mem, snaps, plan);
         PlanTranq(bkey, mem, snaps, plan);
 
         // Soak duty: assigned UNCONDITIONALLY every plan (the fields cost
@@ -876,7 +876,7 @@ void PveGroupCoordinator::Update(uint32 now_ms)
         last_dump_ = "no coordinated dungeon/raid groups";
 }
 
-void PveGroupCoordinator::PlanInterrupts(uint64 bkey, std::vector<Member> const& mem,
+void PveGroupCoordinator::PlanInterrupts(uint64 bkey, DungeonAdvice const& advice, std::vector<Member> const& mem,
                                          std::vector<std::shared_ptr<BotSnapshot const>> const& snaps,
                                          std::unordered_map<uint64, PveOrder>& plan)
 {
@@ -918,8 +918,7 @@ void PveGroupCoordinator::PlanInterrupts(uint64 bkey, std::vector<Member> const&
         Kick::Ability a;
         bool          ready = false;
         bool          busy = false;   // mid own cast: cannot kick before it finishes (a pet's Spell Lock does not wait for its master)
-        float         x = 0.f, y = 0.f, z = 0.f;
-        ObjectGuid    victim;
+        BotSnapshot const* snapshot = nullptr;
         PveOrder*     o = nullptr;
     };
     std::vector<Kicker> kickers;
@@ -940,78 +939,92 @@ void PveGroupCoordinator::PlanInterrupts(uint64 bkey, std::vector<Member> const&
         k.a = a;
         k.ready = Kick::Ready(v, a);
         k.busy = !a.pet && it->second->cast.is_casting && it->second->cast.current_cast_remaining.count() > 0;
-        k.x = it->second->position.x; k.y = it->second->position.y; k.z = it->second->position.z;
-        k.victim = v.victim();
+        k.snapshot = it->second;
         k.o = o;
         kickers.push_back(k);
     }
     if (kickers.empty())
         return;
 
-    // Per casting mob: the union of every bot's view of interruptible casts
-    // on mobs engaged with the group, most urgent first (Raid::Kicks::CastBefore). Each gets the
-    // nearest free interrupters with their kick ready and the mob in range:
-    // rank 0 kicks on sight, rank 1 backs it up (BotSnapshotView::
-    // interrupt_window_open). One mob per interrupter.
-    struct CastingMob { ObjectGuid guid; float x, y, z; int64 rem; NearbyUnit const* u; size_t order; };
+    // Take the union of interruptible casts on mobs engaged with the group.
+    // One claim per mob, even when several bots see the same spell.
+    struct CastingMob { NearbyUnit const* unit; Raid::Kicks::Cast priority; };
     std::vector<CastingMob> casts;
+    auto const& mandatory = advice.mandatory_interrupt_spells;
     for (auto const& sp : snaps)
         for (NearbyUnit const& u : sp->combat.nearby_enemies)
         {
             if (!Kick::Casting(u) || !Kick::EngagedWithGroup(u) || u.cast_remaining.count() < 350) continue;
-            if (std::any_of(casts.begin(), casts.end(), [&](CastingMob const& c) { return c.guid == u.guid; }))
+            if (std::any_of(casts.begin(), casts.end(), [&](CastingMob const& c) { return c.unit->guid == u.guid; }))
                 continue;
-            // A raid rule names casts that go first, in order (Dark Mending before Shadow Bolt; Healing Circle, Greater Polymorph).
-            casts.push_back({ u.guid, u.x, u.y, u.z, int64(u.cast_remaining.count()), &u,
-                Raid::InterruptOrder(sp->position.map_id, u.casting_spell_id) });
+            size_t const order = Raid::InterruptOrder(sp->position.map_id, u.casting_spell_id);
+            bool const required = order == Raid::kNotInterruptFirst &&
+                std::find(mandatory.begin(), mandatory.end(), u.casting_spell_id) != mandatory.end();
+            casts.push_back({ &u, { order, int64(u.cast_remaining.count()), u.guid.GetCounter(), required } });
         }
     if (casts.empty())
         return;
     std::sort(casts.begin(), casts.end(), [](CastingMob const& a, CastingMob const& b)
     {
-        return Raid::Kicks::CastBefore({ a.order, a.rem, a.guid.GetCounter() }, { b.order, b.rem, b.guid.GetCounter() });
+        return Raid::Kicks::CastBefore(a.priority, b.priority);
     });
+    std::vector<Raid::Kicks::Election> elections(casts.size());
+    for (size_t i = 0; i < casts.size(); ++i)
+    {
+        NearbyUnit const& c = *casts[i].unit;
+        for (size_t j = 0; j < kickers.size(); ++j)
+        {
+            Kicker const& k = kickers[j];
+            if (!k.ready || !k.o->interrupt_target.IsEmpty()) continue;
+            // LOS and interruptibility belong to the kicker's own view. Only
+            // nearby_enemies has the LOS check, and selecting a melee victim
+            // does not establish that the bot has reached it.
+            BotSnapshotView const v(*k.snapshot);
+            auto const& enemies = v.nearby_enemies();
+            auto const seen = std::find_if(enemies.begin(), enemies.end(), [&](NearbyUnit const& u) { return u.guid == c.guid; });
+            if (seen == enemies.end() || seen->casting_spell_id != c.casting_spell_id || !Kick::Casting(*seen) ||
+                !Kick::EngagedWithGroup(*seen) || seen->cast_remaining.count() < 350 || !Kick::InRange(v, k.a, *seen))
+                continue;
+            elections[i].candidates.push_back({ k.busy, Kick::Dist(v, *seen), k.low, j });
+        }
+    }
+
     auto& logged = kick_plan_logged_[bkey];
     std::array<ObjectGuid, PveOrder::kMaxInterruptClaims> claimed{};
+    Raid::Kicks::Assign(elections, kickers.size(), claimed.size());
     size_t n_claimed = 0;
-    for (CastingMob const& c : casts)
+    for (size_t i = 0; i < casts.size() && n_claimed < claimed.size(); ++i)
     {
-        if (n_claimed >= claimed.size()) break;
-        std::vector<std::pair<Raid::Kicks::Kicker, Kicker*>> cand;
-        for (Kicker& k : kickers)
-        {
-            if (!k.ready || !k.o->interrupt_target.IsEmpty()) continue;
-            if (!Kick::Affects(k.a, *c.u)) continue;   // a bear's Bash on a stun-immune mob
-            const float dx = c.x - k.x, dy = c.y - k.y, dz = c.z - k.z;
-            const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const bool reach = (k.a.melee && k.victim == c.guid) || d <= k.a.range + (k.a.melee ? 2.5f : 0.f);
-            if (reach) cand.emplace_back(Raid::Kicks::Kicker{ k.busy, d, k.low }, &k);
-        }
-        std::sort(cand.begin(), cand.end(), [](auto const& a, auto const& b) { return Raid::Kicks::KickerBefore(a.first, b.first); });
+        NearbyUnit const& c = *casts[i].unit;
+        auto const& result = elections[i];
+        Kicker const* primary = result.primary ? &kickers[result.primary->index] : nullptr;
+        Kicker const* backup = result.backup ? &kickers[result.backup->index] : nullptr;
         // A listed cast (the Healers' Dark Mending) is logged once per cast with who takes it, or that nobody can: the kick
         // rotation is the Majordomo fight's key, and only a log line says whether it happened.
-        if (c.order != Raid::kNotInterruptFirst)
+        if (casts[i].priority.order != Raid::kNotInterruptFirst)
         {
-            const uint64 state = (uint64(c.u->casting_spell_id) << 32) | (cand.empty() ? 0xFFFFFFFFull : (cand[0].second->low & 0xFFFFFFFFull));
+            const uint64 state = (uint64(c.casting_spell_id) << 32) | (primary ? (primary->low & 0xFFFFFFFFull) : 0xFFFFFFFFull);
             if (uint64& was = logged[c.guid.GetCounter()]; was != state)
             {
                 was = state;
-                CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(c.u->entry);
-                if (cand.empty())
+                CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(c.entry);
+                if (!primary)
                     TC_LOG_INFO("playerbot.v2", "[raid_interrupt] plan: {} ({}) casts {} ({}ms left), no kicker ready in reach ({} kickers)",
-                                ct ? ct->Name : std::string("?"), c.guid.GetCounter(), c.u->casting_spell_id, c.rem, kickers.size());
+                                ct ? ct->Name : std::string("?"), c.guid.GetCounter(), c.casting_spell_id, c.cast_remaining.count(), kickers.size());
                 else
                     TC_LOG_INFO("playerbot.v2", "[raid_interrupt] plan: {} ({}) casts {} ({}ms left) -> {} kicks (spell {}, {:.0f}y{}){}",
-                                ct ? ct->Name : std::string("?"), c.guid.GetCounter(), c.u->casting_spell_id, c.rem,
-                                cand[0].second->name, cand[0].second->a.spell, cand[0].first.dist, cand[0].first.busy ? ", mid-cast" : "",
-                                cand.size() > 1 ? ", " + cand[1].second->name + " backs up" : std::string(", no backup"));
+                                ct ? ct->Name : std::string("?"), c.guid.GetCounter(), c.casting_spell_id, c.cast_remaining.count(),
+                                primary->name, primary->a.spell, result.primary->dist, primary->busy ? ", mid-cast" : "",
+                                backup ? ", " + backup->name + " backs up" : std::string(", no backup"));
             }
         }
-        if (cand.empty()) continue;
-        for (size_t r = 0; r < cand.size() && r < 2; ++r)
+        if (!primary) continue;
+        primary->o->interrupt_target = c.guid;
+        primary->o->interrupt_target_rank = 0;
+        if (backup)
         {
-            cand[r].second->o->interrupt_target = c.guid;
-            cand[r].second->o->interrupt_target_rank = uint8(r);
+            backup->o->interrupt_target = c.guid;
+            backup->o->interrupt_target_rank = 1;
         }
         claimed[n_claimed++] = c.guid;
     }

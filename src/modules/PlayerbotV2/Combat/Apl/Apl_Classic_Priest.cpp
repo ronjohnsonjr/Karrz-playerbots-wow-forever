@@ -197,9 +197,13 @@ bool ShouldShieldSelf(ApPredicateContext const& ctx)
 {
     return ctx.bot.in_combat() && ctx.bot.attackers_count() >= 1 && ctx.bot.hp_pct() <= 60
         && Ready(ctx, POWER_WORD_SHIELD)
-        && !ctx.bot.has_aura(POWER_WORD_SHIELD) && !ctx.bot.has_aura(WEAKENED_SOUL) && !ctx.bot.has_aura(SHADOWFORM);
+        && !ctx.bot.has_aura(POWER_WORD_SHIELD) && !ctx.bot.has_aura(WEAKENED_SOUL) && !ctx.bot.has_aura(SHADOWFORM)
+        && !ClassicHeal::ShieldClaimedByOther(ctx.bot, ctx.bot.guid());
 }
-void DoShieldSelf(ApPredicateContext const&, BotIntentEmitter& e) { e.cast(POWER_WORD_SHIELD); }
+void DoShieldSelf(ApPredicateContext const& ctx, BotIntentEmitter& e)
+{
+    ClassicHeal::EmitShield(ctx.bot, e, ctx.bot.guid());
+}
 
 bool ShouldWand(ApPredicateContext const& ctx)
 {
@@ -222,8 +226,7 @@ bool ShouldShieldCritical(ApPredicateContext const& ctx)
 void DoShieldCritical(ApPredicateContext const& ctx, BotIntentEmitter& e)
 {
     ObjectGuid const t = LowestFriendOrSelf(ctx).guid;
-    if (e.cast(POWER_WORD_SHIELD, t))
-        ClassicHeal::NoteShieldCast(ctx.bot, t);
+    ClassicHeal::EmitShield(ctx.bot, e, t);
 }
 
 // Power Word: Shield on the tank as the pull lands: inside an instance map, the first swings on the group's tank (a Deadmines
@@ -266,8 +269,7 @@ bool ShouldShieldTank(ApPredicateContext const& ctx)
 void DoShieldTank(ApPredicateContext const& ctx, BotIntentEmitter& e)
 {
     ObjectGuid const t = TankToShield(ctx);
-    if (!t.IsEmpty() && e.cast(POWER_WORD_SHIELD, t))
-        ClassicHeal::NoteShieldCast(ctx.bot, t);
+    ClassicHeal::EmitShield(ctx.bot, e, t);
 }
 
 // Renew on the tank early in a pull: instant, 15 s, and the cheapest healing a levelling priest has. The rotation's own Renew sits
@@ -303,8 +305,7 @@ bool ShouldRenewTank(ApPredicateContext const& ctx)
 void DoRenewTank(ApPredicateContext const& ctx, BotIntentEmitter& e)
 {
     ObjectGuid const t = TankToRenew(ctx);
-    if (e.cast(RENEW, t))
-        ClassicHeal::NoteHotCast(ctx.bot, t, RENEW);
+    ClassicHeal::EmitHot(ctx.bot, ctx.group, e, t, RENEW);
 }
 
 // Inner Focus on the next big heal: inside a dungeon or raid a boss cooldown
@@ -373,8 +374,7 @@ bool ShouldRenew(ApPredicateContext const& ctx)
 void DoRenew(ApPredicateContext const& ctx, BotIntentEmitter& e)
 {
     ObjectGuid const t = LowestFriendOrSelf(ctx).guid;
-    if (e.cast(RENEW, t))
-        ClassicHeal::NoteHotCast(ctx.bot, t, RENEW);
+    ClassicHeal::EmitHot(ctx.bot, ctx.group, e, t, RENEW);
 }
 
 // Dispel Magic / Abolish Disease on the member the raid dispel plan gives

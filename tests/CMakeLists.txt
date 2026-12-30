@@ -107,6 +107,22 @@ set_target_properties(tests
       FOLDER
         "tests")
 
+# Decision regressions also run directly from the standalone overlay.
+# The fixtures build temporary executables using g++ and the C++20 library.
+if(BUILD_PLAYERBOT_V2 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+  find_program(PLAYERBOT_TEST_GXX NAMES g++)
+  if(Python3_Interpreter_FOUND AND PLAYERBOT_TEST_GXX)
+    foreach(fixture IN ITEMS dungeon healing interrupts majordomo naxx purge)
+      add_test(NAME "PlayerbotDecision.${fixture}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/playerbot/${fixture}.py")
+      set_tests_properties("PlayerbotDecision.${fixture}" PROPERTIES LABELS "playerbot-decision" TIMEOUT 120)
+    endforeach()
+  else()
+    message(STATUS "Playerbot decision fixtures skipped (need Python 3.9+ and g++)")
+  endif()
+endif()
+
 # Tools-layer tests live in their own executable so pre-existing breakage in
 # tests/game/ doesn't block tooling tests from linking. They need extractor_common, so they exist only with -DTOOLS=1.
 if(TARGET extractor_common)

@@ -7,14 +7,14 @@
 //    always stand in the section the NEXT eruption spares. Sections come from the trap game objects, classified exactly
 //    as the instance script does (classic_instance_naxxramas.cpp OnObjectCreate).
 //  * Sapphiron: in the air phase the raid spreads (Icebolt splashes and freezes its target into an ice block); when the
-//    Frost Breath starts, everybody hides behind the nearest ice block, on the far side from Sapphiron.
+//    Frost Breath starts, everybody hides behind a reachable ice block, on the far side from Sapphiron.
 //  * Instructor Razuvious: a priest bot mind-controls a Deathknight Understudy, which taunts Razuvious and tanks him
 //    (Shield Wall when low). A second priest takes over before the first control runs out. The raid's own tanks leave
 //    Razuvious alone while an understudy holds him and keep the free understudies instead; DPS never kill understudies.
 //  * Grand Widow Faerlina: after each Enrage a priest mind-controls a Worshipper and sacrifices it (Widow's Embrace).
 //  * Gothik the Harvester: he resets unless 10+ living players stand on each side of the combat gate during his speech
 //    (naxx/classic_boss_gothik.cpp HasLessPlayersPerSide), and the gate closes at the pull. So before the pull, while a
-//    raid member is in his room and the gate is open, the raid splits: tanks, healers and DPS alternate between the live
+//    raid member is in his room and the gate is open, the raid splits: tanks, healers and DPS balance between the live
 //    side (y <= gate y, where his waves spawn) and the dead side; humans count on whatever side they stand. In the fight
 //    the gate stays closed until he opens it, so every bot only fights enemies on its own side.
 
@@ -293,40 +293,45 @@ bool SapphironMove(Plan const& plan, Member const& self, uint32_t now, RaidOrder
 
     if (Casting(sapphiron, kFrostBreath) || Casting(sapphiron, kFrostBreathDummy))
     {
-        // Hide: stand right behind the nearest ice block, on the line from Sapphiron through the block.
+        // Check existing cover before spending any path probes, even if another block happens to be closer.
         std::list<GameObject*> blocks;
         sapphiron->GetGameObjectListWithEntryInGrid(blocks, kIceBlock, 150.0f);
-        GameObject* nearest = nullptr;
-        float nearestDist = 0.0f;
+        struct Cover { GameObject* block; float distance, away; };
+        std::vector<Cover> cover;
+        bool const holdMelee = !self.ranged && !self.healer;
         for (GameObject* block : blocks)
         {
             if (!block->isSpawned())
                 continue;
-            float const d = Dist2D(bot->GetPositionX(), bot->GetPositionY(), block->GetPositionX(), block->GetPositionY());
-            if (!nearest || d < nearestDist) { nearest = block; nearestDist = d; }
-        }
-        if (!nearest)
-            return false;
-        // Melee and tanks stay behind the block instead of chasing Sapphiron (casters may keep casting from cover).
-        out.hold_melee = !self.ranged && !self.healer;
-        float const away = std::atan2(nearest->GetPositionY() - sapphiron->GetPositionY(), nearest->GetPositionX() - sapphiron->GetPositionX());
-        int pathChecks = 0;
-        for (float distance : { 3.0f, 2.5f, 4.0f })
-            for (float side : { 0.0f, 0.25f, -0.25f })
+            float const x = block->GetPositionX(), y = block->GetPositionY();
+            float const away = std::atan2(y - sapphiron->GetPositionY(), x - sapphiron->GetPositionX());
+            if (Dist2D(bot->GetPositionX(), bot->GetPositionY(), x + 3.0f * std::cos(away), y + 3.0f * std::sin(away)) < 1.2f)
             {
-                float const px = nearest->GetPositionX() + distance * std::cos(away + side);
-                float const py = nearest->GetPositionY() + distance * std::sin(away + side);
-                if (Dist2D(bot->GetPositionX(), bot->GetPositionY(), px, py) < 1.2f)
-                    return true;   // already hidden
-                if (++pathChecks > 5)
-                    return true;
-                float pz = 0.0f;
-                if (!Usable(bot, px, py, nearest->GetPositionZ(), pz, /*urgent*/ true))
-                    continue;
-                SetMove(out, px, py, pz, "hide behind ice block");
+                out.hold_melee = holdMelee;
                 return true;
             }
-        return true;
+            cover.push_back({ block, Dist2D(bot->GetPositionX(), bot->GetPositionY(), x, y), away });
+        }
+        std::stable_sort(cover.begin(), cover.end(), [](Cover const& a, Cover const& b) { return a.distance < b.distance; });
+
+        // Try the centre line behind each block before offsets. Keep the same five urgent probes per bot.
+        struct Offset { float distance, turn; };
+        constexpr Offset spots[] = { { 3.0f, 0.0f }, { 3.0f, 0.25f }, { 3.0f, -0.25f }, { 2.5f, 0.0f }, { 4.0f, 0.0f } };
+        int pathChecks = 0;
+        for (Offset const& spot : spots)
+            for (Cover const& c : cover)
+            {
+                if (++pathChecks > 5)
+                    return false;
+                float const px = c.block->GetPositionX() + spot.distance * std::cos(c.away + spot.turn);
+                float const py = c.block->GetPositionY() + spot.distance * std::sin(c.away + spot.turn);
+                float pz = 0.0f;
+                if (!Usable(bot, px, py, c.block->GetPositionZ(), pz, /*urgent*/ true))
+                    continue;
+                out.hold_melee = holdMelee;
+                return SetMove(out, px, py, pz, "hide behind ice block");
+            }
+        return false;   // leave generic hazard avoidance available if no cover was reachable
     }
 
     // Icebolts: keep apart so a splash or a block does not take two players.
@@ -625,24 +630,31 @@ void NaxxPrePullGothik(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& orde
     if (!inRoom || plan.members.size() < 2 * kSideMinimum)
         return;
 
-    // Humans stay where they are and count for that side; bots alternate within each role so both sides get tanks,
-    // healers and damage, starting with the side that has fewer humans.
+    // Humans stay put. Balance tanks and healers first, but never send a bot to a full side:
+    // two humans on live and 18 alternating bots would leave just nine players on dead.
+    auto const role = [](Member const& m) { return m.tank ? 0 : m.healer ? 1 : 2; };
+    size_t const sideCap = (plan.members.size() + 1) / 2;
     uint32_t live = 0, dead = 0;
+    uint32_t liveRole[3] = {}, deadRole[3] = {};
     for (Member const& m : plan.members)
         if (!m.bot)
-            ++(LiveSide(gate, m.p->GetPositionY()) ? live : dead);
-    bool nextLive = live <= dead;
+        {
+            bool const side = LiveSide(gate, m.p->GetPositionY());
+            ++(side ? live : dead);
+            ++(side ? liveRole : deadRole)[role(m)];
+        }
     std::vector<Member const*> ordered;
     for (int pass = 0; pass < 3; ++pass)
         for (Member const& m : plan.members)
-            if (m.bot && (pass == 0 ? m.tank : pass == 1 ? m.healer : (!m.tank && !m.healer)))
+            if (m.bot && role(m) == pass)
                 ordered.push_back(&m);
     uint32_t const instance = first->GetInstanceId();
     uint32_t index = 0;
     for (Member const* m : ordered)
     {
-        bool const side = nextLive;
-        nextLive = !nextLive;
+        int const r = role(*m);
+        bool const preferLive = liveRole[r] == deadRole[r] ? live <= dead : liveRole[r] < deadRole[r];
+        bool const side = live < sideCap && (dead >= sideCap || preferLive);
         ++index;
         GothSpot& spot = g_gothSpot[m->p->GetGUID().GetCounter()];
         if (spot.instance != instance || spot.live != side)
@@ -665,6 +677,7 @@ void NaxxPrePullGothik(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& orde
             spot = { instance, side, x, y, z };
         }
         ++(side ? live : dead);
+        ++(side ? liveRole : deadRole)[r];
         RaidOrder& o = orders[m->p->GetGUID().GetCounter()];
         o.active = true;
         o.prepull = true;

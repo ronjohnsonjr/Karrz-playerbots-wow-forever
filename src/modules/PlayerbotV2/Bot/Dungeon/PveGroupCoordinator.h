@@ -52,6 +52,7 @@ class Unit;
 namespace Playerbot {
 
 struct GroupMemberSummary;
+struct DungeonAdvice;
 
 class PveGroupCoordinator
 {
@@ -196,7 +197,7 @@ private:
     // Interrupt rotation (Classic: live-ability ranks + per-casting-mob
     // assignment) and the hunter Tranquilizing Shot order. World thread,
     // inside Update(); write interrupt_* / tranq_rank into `plan`.
-    void PlanInterrupts(uint64 bkey, std::vector<Member> const& mem,
+    void PlanInterrupts(uint64 bkey, DungeonAdvice const& advice, std::vector<Member> const& mem,
                         std::vector<std::shared_ptr<BotSnapshot const>> const& snaps,
                         std::unordered_map<uint64, PveOrder>& plan);
     void PlanTranq(uint64 bkey, std::vector<Member> const& mem,
