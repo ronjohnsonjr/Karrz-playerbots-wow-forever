@@ -284,6 +284,9 @@ TEST_CASE("Kick election: Dark Mending before every other cast, a free kicker be
     CHECK(Kicks::CastBefore(mending, bolt));                                 // the list's order wins over the time left
     CHECK_FALSE(Kicks::CastBefore(bolt, mending));
     CHECK(Kicks::CastBefore(bolt, other));
+    Kicks::Cast const heal{ kNotInterruptFirst, 950, 11, true };
+    CHECK(Kicks::CastBefore(bolt, heal));                                   // explicit raid order wins
+    CHECK(Kicks::CastBefore(heal, other));                                  // mandatory advice beats urgency
     CHECK(Kicks::CastBefore(Kicks::Cast{ 2, 400, 9 }, Kicks::Cast{ 2, 900, 1 }));   // same order: the one about to land first
     CHECK(Kicks::CastBefore(Kicks::Cast{ 2, 400, 1 }, Kicks::Cast{ 2, 400, 9 }));   // then the lowest guid
 
@@ -292,4 +295,43 @@ TEST_CASE("Kick election: Dark Mending before every other cast, a free kicker be
     CHECK_FALSE(Kicks::KickerBefore(busyNear, freeFar));
     CHECK(Kicks::KickerBefore(freeNear, freeFar));                           // both free: the nearest
     CHECK(Kicks::KickerBefore(Kicks::Kicker{ false, 3.f, 2 }, freeNear));    // same distance: the lowest guid
+}
+
+TEST_CASE("Kick election covers reachable casts before spending a backup", "[ClassicRaidFightScript]")
+{
+    using namespace Playerbot::Raid::Kicks;
+    Kicker const a{ false, 1.f, 10, 0 }, b{ false, 2.f, 20, 1 }, c{ false, 3.f, 30, 2 }, d{ false, 4.f, 40, 3 };
+    std::vector<Election> casts(4);
+    casts[0].candidates = { a, b };
+    casts[1].candidates = { b, c, d };
+    casts[2].candidates = { a };
+    casts[3].candidates = { d };
+    Assign(casts, 4, 3);
+
+    // A is the only bot in reach of the third cast. B replaces A on the
+    // first and C replaces B on the second. The fourth exceeds the claim cap.
+    REQUIRE(casts[0].primary.has_value());
+    REQUIRE(casts[1].primary.has_value());
+    REQUIRE(casts[2].primary.has_value());
+    CHECK(casts[0].primary->low == b.low);
+    CHECK(casts[1].primary->low == c.low);
+    CHECK(casts[2].primary->low == a.low);
+    CHECK_FALSE(casts[3].primary.has_value());
+    REQUIRE(casts[1].backup.has_value());
+    CHECK(casts[1].backup->low == d.low);
+}
+
+TEST_CASE("A lower priority cast cannot leave an urgent heal with a busy primary", "[ClassicRaidFightScript]")
+{
+    using namespace Playerbot::Raid::Kicks;
+    Kicker const ready{ false, 8.f, 10, 0 }, busy{ true, 3.f, 20, 1 };
+    std::vector<Election> casts(2);
+    casts[0].candidates = { busy, ready };
+    casts[1].candidates = { ready };
+    Assign(casts, 2, 2);
+    REQUIRE(casts[0].primary.has_value());
+    REQUIRE(casts[0].backup.has_value());
+    CHECK(casts[0].primary->low == ready.low);
+    CHECK(casts[0].backup->low == busy.low);
+    CHECK_FALSE(casts[1].primary.has_value());
 }
