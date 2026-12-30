@@ -765,19 +765,8 @@ public:
     // ------------------------------------------------------------------
     // Dungeon-run mode (Phase B of GROUP_DUNGEON_PLAN.md).
     //
-    // When Active, the bot drives the dungeon execution rules
-    // (idle:tank_pull_next, idle:dungeon_interrupt, etc) instead of
-    // waiting for an owner /follow / /come / /attack cycle. Activated
-    // by:
-    //   * Bot is group leader inside a dungeon AND the rest of the
-    //     group is bots owned by the same account.
-    //   * Owner whisper /squadrun or party /;run.
-    //   * Group leadership handover to the bot while inside an
-    //     instance (auto-trigger).
-    // Deactivated by:
-    //   * Bot exits the dungeon map.
-    //   * Group disbanded.
-    //   * Owner /squadstop or ;stop.
+    // Grouped bots auto-start once per dungeon visit. Leadership changes and
+    // transient group snapshots must not undo the owner's Stop.
     // Paused (e.g. /run pause) suspends pulls but keeps healing /
     // defensive logic alive — used between difficult packs.
     enum class DungeonRunMode : uint8 { Off = 0, Active = 1, Paused = 2 };
@@ -785,13 +774,44 @@ public:
     DungeonRunMode dungeon_run_mode() const { return dungeon_run_mode_; }
     void           set_dungeon_run_mode(DungeonRunMode m)
     {
-        // Reset waypoint index on flip-to-Active so a fresh `;run`
-        // starts the progression from the beginning of the current
-        // dungeon's path. No effect on Off/Paused transitions.
-        if (m == DungeonRunMode::Active && dungeon_run_mode_ != DungeonRunMode::Active)
+        if (m == DungeonRunMode::Active && dungeon_run_mode_ == DungeonRunMode::Off)
             dungeon_waypoint_index_ = 0;
         dungeon_run_mode_ = m;
     }
+
+    void command_dungeon_run(DungeonRunMode mode, uint32 map, uint32 instance, uint32 now)
+    {
+        // Serialize the command with first entry. A late snapshot from the
+        // previous map must not consume an early Stop on the new map.
+        std::lock_guard<std::mutex> lock(dungeon_visit_mutex_);
+        dungeon_command_ms_ = now;
+        dungeon_auto_visit_ = (uint64(map) << 32) | instance;
+        set_dungeon_run_mode(mode);
+    }
+
+    void update_dungeon_visit(bool inside, bool grouped, uint32 map, uint32 instance, uint32 published)
+    {
+        std::lock_guard<std::mutex> lock(dungeon_visit_mutex_);
+        if (dungeon_command_ms_ && int32(published - dungeon_command_ms_) <= 0)
+            return;
+        dungeon_command_ms_ = 0;
+        uint64 const visit = (uint64(map) << 32) | instance;
+        if (inside && dungeon_auto_visit_ == visit)
+            return;
+        if (!inside || dungeon_auto_visit_)
+        {
+            // Direct instance transfers need not pass through an outdoor tick.
+            dungeon_auto_visit_ = 0;
+            if (dungeon_run_mode_ != DungeonRunMode::Off)
+                set_dungeon_run_mode(DungeonRunMode::Off);
+        }
+        if (!inside || !grouped)
+            return;
+        dungeon_auto_visit_ = visit;
+        if (dungeon_run_mode_ == DungeonRunMode::Off)
+            set_dungeon_run_mode(DungeonRunMode::Active);
+    }
+
     // The autopilot (DungeonDispatch: tank advance / pull / engage boss / catch-up, the
     // regroup-to-tank and hold moves, State_InGroup's dungeon movement ownership) only drives
     // while nothing suspends it; the run mode itself stays Active, so it resumes on release.
@@ -2680,6 +2700,7 @@ public:
                                // object's guid_low (bit 41 set). Companion quest help
                                // (idle:companion_quest_*): 15s between attempts on the same quest / object.
         CompanionQuestShare = 56, // target = 0 (per bot). One auto-share pass per 90s.
+        DungeonExit = 57, // target = instance or map. Wait for a portal or hearthstone transfer.
     };
     static constexpr uint32 kActionRetryLockoutMs = 5u * 60u * 1000u;
     // Per-kind cooldown override — most actions use the 5 min default, but
@@ -2689,6 +2710,8 @@ public:
     {
         switch (k)
         {
+            case ActionKind::DungeonExit:
+                return 15u * 1000u;
             case ActionKind::BgUseGo:
                 // BG banner / flag click. The idle rule documents a 3 s per-GO retry (flag mechanics need fast retries), but no
                 // override existed, so the 5 min default applied. That never showed while a click was instant (a bot rarely needed
@@ -3287,7 +3310,7 @@ public:
     uint8 dungeon_waypoint_index() const { return dungeon_waypoint_index_; }
     void  set_dungeon_waypoint_index(uint8 i) { dungeon_waypoint_index_ = i; }
 private:
-    uint8          dungeon_waypoint_index_ = 0;
+    std::atomic<uint8> dungeon_waypoint_index_{0};
     bool           rez_acked_         = false;
     bool           corpse_recovery_emitted_ = false;
     uint32         ghost_since_ms_   = 0;
@@ -3447,7 +3470,7 @@ private:
     std::atomic<bool>  tactic_burn_{false};
     std::atomic<bool>  tactic_save_mana_{false};
     std::atomic<bool>  loot_all_{false};
-    DungeonRunMode dungeon_run_mode_      = DungeonRunMode::Off;
+    std::atomic<DungeonRunMode> dungeon_run_mode_{DungeonRunMode::Off};
     std::atomic<uint32_t> follow_drop_until_ms_{0};
     std::atomic<uint32_t> follow_drop_since_ms_{0};
     std::atomic<uint32_t> follow_drop_fine_until_ms_{0};
@@ -3462,12 +3485,9 @@ private:
     // remains in. Otherwise `/bgrun stop` would flip back to Active
     // every tick the bot's still in the BG.
     bool           prev_in_battleground_  = false;
-    // Edge-detect helper for the LFG-dungeon auto-run arm: true while
-    // (inside instance && group is LFG). Armed only on the false→true
-    // transition so `/run stop` sticks for the rest of the visit instead
-    // of being overwritten back to Active every tick (same bug class as
-    // the level-triggered /bgrun stop no-op).
-    bool           prev_lfg_dungeon_auto_ = false;
+    std::mutex     dungeon_visit_mutex_;
+    uint64         dungeon_auto_visit_ = 0;
+    uint32         dungeon_command_ms_ = 0;
     // Edge-detect helper for "FC down" callout: whether last tick's
     // snapshot showed a non-empty friendly flag carrier. true→false
     // transition fires a single raid-chat warning.
@@ -3527,8 +3547,6 @@ private:
 public:
     bool prev_in_battleground() const { return prev_in_battleground_; }
     void set_prev_in_battleground(bool v) { prev_in_battleground_ = v; }
-    bool prev_lfg_dungeon_auto() const { return prev_lfg_dungeon_auto_; }
-    void set_prev_lfg_dungeon_auto(bool v) { prev_lfg_dungeon_auto_ = v; }
     bool prev_friendly_fc_set() const { return prev_friendly_fc_set_; }
     void set_prev_friendly_fc_set(bool v) { prev_friendly_fc_set_ = v; }
     BgAdviceCache&       bg_advice_cache()       { return bg_advice_cache_; }

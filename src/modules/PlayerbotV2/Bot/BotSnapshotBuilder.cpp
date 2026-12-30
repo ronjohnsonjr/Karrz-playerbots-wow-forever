@@ -4321,24 +4321,6 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
         }
     }
 
-    // Closest IsDungeonBoss enemy in nearby_enemies — drives the boss-
-    // engagement and interrupt rules without each rule walking the
-    // vector. We pick the first match (nearby_enemies is sorted by
-    // squared distance, so this is also the closest).
-    for (auto const& u : snap->combat.nearby_enemies)
-    {
-        if (!u.is_dungeon_boss && !u.is_boss_rank) continue;
-        if (u.hp <= 0) continue;
-        snap->dungeon_exec.current_boss_guid                    = u.guid;
-        snap->dungeon_exec.current_boss_entry                   = u.entry;
-        snap->dungeon_exec.current_boss_hp                      = u.hp;
-        snap->dungeon_exec.current_boss_max_hp                  = u.max_hp;
-        snap->dungeon_exec.current_boss_casting_spell           = u.casting_spell_id;
-        snap->dungeon_exec.current_boss_casting_interruptible   = u.is_interruptible;
-        snap->dungeon_exec.current_boss_cast_remaining          = u.cast_remaining;
-        break;
-    }
-
     // ---- Auras: own + on victim/target ----
     // CopyAuras walks the unit's aura table (typically 10-30 entries
     // with mechanics + dispel + caster resolution per aura) — each call
@@ -4826,6 +4808,24 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             if (enemy_outbound_scan)
                 record_outbound_for(t);
         }
+    }
+
+    // Closest IsDungeonBoss enemy in nearby_enemies — drives the boss-
+    // engagement and interrupt rules without each rule walking the
+    // vector. We pick the first match (nearby_enemies is sorted by
+    // squared distance, so this is also the closest).
+    for (auto const& u : snap->combat.nearby_enemies)
+    {
+        if (!u.is_dungeon_boss && !u.is_boss_rank) continue;
+        if (u.hp <= 0) continue;
+        snap->dungeon_exec.current_boss_guid                    = u.guid;
+        snap->dungeon_exec.current_boss_entry                   = u.entry;
+        snap->dungeon_exec.current_boss_hp                      = u.hp;
+        snap->dungeon_exec.current_boss_max_hp                  = u.max_hp;
+        snap->dungeon_exec.current_boss_casting_spell           = u.casting_spell_id;
+        snap->dungeon_exec.current_boss_casting_interruptible   = u.is_interruptible;
+        snap->dungeon_exec.current_boss_cast_remaining          = u.cast_remaining;
+        break;
     }
 
     // ---- Nearby friends (40yd, capped) ----

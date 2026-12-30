@@ -1440,6 +1440,41 @@ static bool IsKnownBossUnit(uint32 map_id, NearbyUnit const& u)
     return mt && (mt->flags & Tactics::Mob::Boss) != 0;
 }
 
+// Seeing a boss in the grid grants no permission to pull through a wall,
+// start on a reserved target or bypass the owner's mark on an idle mob.
+static bool DungeonTargetAllowed(BotSnapshotView const& s, GroupSnapshotView const& g,
+                                 BotAI const& ai, NearbyUnit const* u)
+{
+    if (!u || u->hp <= 0 || !u->in_los || u->is_pacified || u->untargetable || u->is_cc_locked ||
+        s.raw().pve_order.cc_reserved_mob(u->guid))
+        return false;
+    return MarkGate::SymbolOf(g, u->guid) == 0xFF || MarkGate::MayEngage(s, ai, &g, u->guid, u);
+}
+
+static NearbyUnit const* DungeonEnemy(BotSnapshotView const& s, ObjectGuid guid)
+{
+    // An attacker row can have default line of sight. Only the nearby scan measures it.
+    for (auto const& u : s.nearby_enemies())
+        if (u.guid == guid) return &u;
+    return nullptr;
+}
+
+static bool DungeonBossHeld(BotSnapshotView const& s, GroupSnapshotView const& g, BotAI const& ai, ObjectGuid boss)
+{
+    if (ai.holding_position(s.published_at_ms()) || ai.engage_shielded(boss, s.published_at_ms()) ||
+        s.raw().pve_order.cc_reserved_mob(boss))
+        return true;
+    auto const* unit = DungeonEnemy(s, boss);
+    return (unit && unit->is_cc_locked) ||
+           (MarkGate::SymbolOf(g, boss) != 0xFF && !MarkGate::MayEngage(s, ai, &g, boss, unit));
+}
+
+static bool CanOpenDungeonBoss(BotSnapshotView const& s, GroupSnapshotView const& g, BotAI const& ai, ObjectGuid boss)
+{
+    return !ai.holding_position(s.published_at_ms()) && !ai.engage_shielded(boss, s.published_at_ms()) &&
+           DungeonTargetAllowed(s, g, ai, DungeonEnemy(s, boss));
+}
+
 // Throttled [step_hold] diag — ONE log site for the whole step-hold family
 // (2026-07-03) so forensics can grep a single tag instead of chasing
 // per-site duplicates; rule_tag identifies which OOC emit site held.
@@ -7507,9 +7542,8 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
         //      so bots without a stone (or mid-CD) just stay parked
         //      until ready — the loop-requeue rule below picks up
         //      after the bot is back outside the instance.
-        // Mode flips to Off only on definitive exit (hearth fired or
-        // teleporter used). The walk-to-portal step keeps mode Active
-        // so the next tick re-evaluates exit options.
+        // An accepted intent can fail on the world thread. Keep the run
+        // active until the snapshot confirms exit and allow paced retries.
         // Human-aware: the auto-leave ladder was built for ALL-BOT groups
         // (leave + re-queue loop). A HUMAN group member still inside the
         // instance means the run is over when THEY say it is — TC marks
@@ -7559,10 +7593,13 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                 }
             }
 
+            uint64 const exit_key = (uint64(here) << 32) | s.raw().position.instance_id;
+            if (ai.action_recently_tried(BotAI::ActionKind::DungeonExit, exit_key, now_ms))
+                return true;
             if (close_portal)
             {
-                emit.use_game_object(close_portal->guid);
-                ai.set_dungeon_run_mode(BotAI::DungeonRunMode::Off);
+                if (!emit.use_game_object(close_portal->guid)) return false;
+                ai.note_action_retry(BotAI::ActionKind::DungeonExit, exit_key, now_ms);
                 ai.set_last_rule_fired("idle:dungeon_complete_use_portal");
                 return true;
             }
@@ -7580,8 +7617,8 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
             }
             if (s.can_hearth())
             {
-                emit.hearth();
-                ai.set_dungeon_run_mode(BotAI::DungeonRunMode::Off);
+                if (!emit.hearth()) return false;
+                ai.note_action_retry(BotAI::ActionKind::DungeonExit, exit_key, now_ms);
                 ai.set_last_rule_fired("idle:dungeon_complete_hearth");
                 return true;
             }
@@ -7731,6 +7768,9 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     for (auto const& u : s.raw().combat.nearby_enemies)
                     {
                         if (u.hp <= 0) continue;
+                        // A script priority cannot release a mark that the owner is holding.
+                        if (MarkGate::SymbolOf(g, u.guid) != 0xFF && !MarkGate::MayEngage(s, ai, &g, u.guid, &u))
+                            continue;
                         CcCandidate c;
                         c.hits_me = u.victim == s.guid();
                         c.locked = u.is_cc_locked;
@@ -7754,9 +7794,10 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                         cc = cand_spells[at];
                     }
                 }
-                if (!pick.IsEmpty() && cc != 0)
+                if (!pick.IsEmpty() && cc != 0 &&
+                    (MarkGate::SymbolOf(g, pick) == 0xFF || MarkGate::MayEngage(s, ai, &g, pick)) &&
+                    emit.cast(cc, pick))
                 {
-                    emit.cast(cc, pick);
                     ai.set_last_rule_fired(moon == pick
                         ? "idle:dungeon_auto_cc_marked"
                         : "idle:dungeon_auto_cc_script");
@@ -8081,16 +8122,31 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
             }
         }
 
-        // Dungeon interrupt — break boss/trash casts. With an active
-        // PvE-coordinator plan, interrupts run as a true ROTATION:
-        // rank 0 kicks on sight, rank 1 backs up only when the cast is
-        // still in flight near its end (rank 0's kick landing flips
-        // is_casting off first), ranks 2+ HOLD their cooldown for the
-        // NEXT cast, and off-rotation classes (healers with a kick)
-        // fire only as a last resort. Without a plan, the legacy
-        // per-bot 500ms self-throttle applies — which let every capable
-        // kicker burn its interrupt on the same cast.
-        if (s.is_alive() && !s.is_casting() && !s.in_combat())
+        // The tank can be fighting before this bot enters combat. Honour
+        // the same Classic assignments, reach and timing as the rotation.
+        // A waiting primary must not spend its kick in the legacy loop.
+        bool const idle_kicker = s.is_alive() && !s.is_casting() && !s.in_combat();
+        if (idle_kicker && IsVanillaRealm() && s.raw().pve_order.active)
+        {
+            namespace Kick = Combat::Interrupt;
+            Kick::Ability const ability = Kick::ClassicAbility(s);
+            if (now_ms - ai.last_interrupt_ms() >= 500 && Kick::Ready(s, ability))
+            {
+                Kick::Choice const choice = Kick::Pick(s, ability);
+                if (choice.unit && Kick::EngagedWithGroup(*choice.unit) && DungeonTargetAllowed(s, g, ai, choice.unit))
+                {
+                    bool const pushed = ability.pet ? emit.pet_cast(ability.spell, choice.unit->guid)
+                                                    : emit.cast(ability.spell, choice.unit->guid);
+                    if (pushed)
+                    {
+                        ai.note_interrupt(now_ms);
+                        ai.set_last_rule_fired("idle:dungeon_interrupt_assigned");
+                        return true;
+                    }
+                }
+            }
+        }
+        else if (idle_kicker)
         {
             // Rotation gate shared by the boss and trash paths below.
             // `rem_ms` is the observed cast's remaining time (-1 when
@@ -8122,7 +8178,8 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
             // table; gate on knows_spell + is_ready.
             if (s.has_visible_boss() &&
                 s.current_boss_casting_spell() != 0 &&
-                s.current_boss_casting_interruptible())
+                s.current_boss_casting_interruptible() &&
+                DungeonTargetAllowed(s, g, ai, DungeonEnemy(s, s.current_boss_guid())))
             {
                 const uint32 ispell = ClassInterrupt(s.cls(), s.spec());
                 if (ispell != 0 && s.knows_spell(ispell) && s.is_ready(ispell))
@@ -8131,9 +8188,9 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     // a tick to land and the snapshot to refresh.
                     if (interrupt_turn(
                             int64(s.current_boss_cast_remaining().count())) &&
-                        now_ms - ai.last_interrupt_ms() >= 500)
+                        now_ms - ai.last_interrupt_ms() >= 500 &&
+                        emit.cast(ispell, s.current_boss_guid()))
                     {
-                        emit.cast(ispell, s.current_boss_guid());
                         ai.note_interrupt(now_ms);
                         ai.set_last_rule_fired("idle:dungeon_interrupt_boss");
                         return true;
@@ -8148,7 +8205,7 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
             for (auto const& u : s.raw().combat.nearby_enemies)
             {
                 if (!u.is_casting || !u.is_interruptible) continue;
-                if (u.hp <= 0) continue;
+                if (!DungeonTargetAllowed(s, g, ai, &u)) continue;
                 // Mandatory list takes priority — never let these cast
                 // even if the bot has only partial CD remaining.
                 bool mandatory = false;
@@ -8174,7 +8231,7 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                 }
                 else if (!mandatory && now_ms - ai.last_interrupt_ms() < 500)
                     break;
-                emit.cast(ispell, u.guid);
+                if (!emit.cast(ispell, u.guid)) continue;
                 ai.note_interrupt(now_ms);
                 ai.set_last_rule_fired(mandatory
                     ? "idle:dungeon_interrupt_mandatory"
@@ -9170,6 +9227,7 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     if (dbg) s_pack_yield_dbg_ms = now_ms;
                     auto pull_from_here = [&](char const* why) -> bool
                     {
+                        if (!DungeonTargetAllowed(s, g, ai, pk)) return false;
                         if (!emit.start_attack(pk->guid)) return false;
                         ai.note_engage(pk->guid, now_ms);
                         TC_LOG_INFO("playerbot.v2",
@@ -9525,6 +9583,11 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                                 btx = wp.x; bty = wp.y; btz = wp.z;
                                 engage_target = nullptr;
                             }
+                            if (engage_target && DungeonBossHeld(s, g, ai, engage_target->GetGUID()))
+                            {
+                                ai.set_last_rule_fired("idle:dungeon_boss_held");
+                                return true;
+                            }
                             adv_have_boss = true;
                             adv_boss_x = btx;
                             adv_boss_y = bty;
@@ -9613,6 +9676,7 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                             // tank engages the boss directly below.
                             if (engage_target && bd2 <= kBossEngageR2 && in_los)
                             {
+                                if (!CanOpenDungeonBoss(s, g, ai, engage_target->GetGUID())) return true;
                                 // Pull: stationary boss, chasing can't overshoot.
                                 if (!emit.start_attack(engage_target->GetGUID()))
                                     return false;
@@ -11334,6 +11398,8 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
                     if (u.hp <= 0) continue;
                     const bool last_held = held_last && u.guid == held_last->guid;
                     if (!u.victim.IsEmpty() && !last_held) continue;          // already engaged by someone
+                    if (MarkGate::SymbolOf(g, u.guid) != 0xFF && !MarkGate::MayEngage(s, ai, &g, u.guid, &u)) continue;
+                    if (!last_held && s.raw().pve_order.cc_reserved_mob(u.guid)) continue;
                     if (IsKnownBossUnit(s.map_id(), u)) continue;   // bosses (either boss flag, or the tactics table's) go through engage_boss
                     // Environmental/unkillable mobs (scene props, Mining Powder
                     // entry 48284, training dummies) have no_xp_kill or PACIFIED.
@@ -11749,6 +11815,7 @@ bool DungeonDispatch(BotSnapshotView const& s, BotAI& ai,
               !s.raw().pve_order.main_tank.IsEmpty() &&
               s.raw().pve_order.main_tank != s.guid()) &&
             s.has_visible_boss() &&
+            CanOpenDungeonBoss(s, g, ai, s.current_boss_guid()) &&
             !s.is_encounter_in_progress() &&
             // The pull gate of idle:tank_pull_next, whole: post-kill pacing,
             // chat pause, no special phase, nobody in combat, group ready
@@ -20768,93 +20835,10 @@ void DispatchIdle(BotAI& ai,
     // and bg_run_mode stayed permanently Off → the whole tactical layer was
     // dead for the entire match. The transitions stay EDGE-TRIGGERED so a
     // /bgrun stop mid-match still sticks (it is not re-armed level-style).
-    // ---- Dungeon-run mode auto-activation (Phase B5/I3) ----
-    // When the bot is inside a dungeon AND is the group leader, the
-    // dungeon-run mode auto-activates so the squad runs the dungeon
-    // without an explicit /squadrun. Auto-deactivates when the bot
-    // leaves the instance map (typical via portal or instance reset).
-    //
-    // Auto-activate rule: bot in dungeon/raid + leader == bot + mode==Off.
-    // Auto-deactivate rule: bot NOT in dungeon/raid + mode!=Off.
-    // Raids share the same DungeonScript registry by map_id, so the same
-    // advice/rules system drives them.
-    const bool in_instance = s.is_in_dungeon() || s.raw().instance_ctx.is_in_raid;
-    if (in_instance)
-    {
-        if (ai.dungeon_run_mode() == BotAI::DungeonRunMode::Off)
-        {
-            // Leader check via the GroupSnapshotView. When the bot is
-            // the group leader inside an instance, treat that as an
-            // implicit "you're driving this run" handover.
-            if (g.exists() && g.leader() == s.guid())
-                ai.set_dungeon_run_mode(BotAI::DungeonRunMode::Active);
-        }
-        // LFG-group auto-run (2026-06-11): everyone who queued the dungeon
-        // finder signed up for an auto-run — including NON-LEADER bots when
-        // a human player holds lead (live: human + 4 bots in Deadmines,
-        // bots idle at the entrance because only the leader path armed).
-        // EDGE-TRIGGERED on the false→true transition of
-        // (in_instance && group is LFG) so `/run stop` sticks for the rest
-        // of the visit instead of re-arming every tick.
-        //
-        // Trigger on EITHER the group's LFG flag OR this bot's own LFG-queue
-        // record. The group-flag path alone is INSUFFICIENT: a group the
-        // finder forms from solo-queued bots is tracked as an active LFG
-        // dungeon by LFGMgr (GroupsStore Dungeon=N, State=In dungeon) yet does
-        // NOT reliably carry Group::GROUP_FLAG_LFG — observed live 2026-06-25
-        // (dungeontest squad inside Deadmines: group kind=party, is_lfg()=
-        // false). With only g.is_lfg(), just the LEADER armed (via the leader
-        // check above); the non-leader DPS/healer never entered dungeon-run
-        // mode, so DungeonDispatch (prio 720) was skipped for them, they fell
-        // through to generic ingroup:follow_recall, and — crucially — the
-        // DungeonDispatch hard-stop that suppresses world-idle questing inside
-        // an instance never ran, so the quest picker walked them onto an
-        // off-mesh entrance perch and the whole run wedged on the cohesion
-        // gate. last_lfg_dungeon_id is set the instant a bot queues the
-        // finder, so it arms run-mode reliably for non-leaders too, and it is
-        // edge-triggered + in_instance-gated like the group-flag path. (It
-        // persists post-run for the loop-requeue rule, but run-mode is forced
-        // Off on leaving the instance below, so a stale id can only re-arm the
-        // bot inside SOME dungeon — which is the desired auto-run anyway.)
-        {
-            // Third signal s.lfg_in_dungeon(): the LFGMgr per-player DUNGEON
-            // state, surfaced into the snapshot on the world thread. It is the
-            // ONLY one of the three that survives a worldserver restart — a
-            // squad reloaded mid-run after a crash has g.is_lfg()==false (no
-            // GROUP_FLAG_LFG on a finder-formed bot group) AND
-            // last_lfg_dungeon_id reset to 0, so without this the non-leader
-            // followers never re-armed dungeon-run mode and pinned on generic
-            // follow_recall across the foundry off-mesh bridge (squad split,
-            // 57 min frozen, 2026-06-25). See BotSnapshotBuilder lfg.in_dungeon.
-            // Robust auto-run signal (2026-06-27): the three LFG signals each
-            // desync per-bot — a finder-formed group lacks GROUP_FLAG_LFG
-            // (g.is_lfg()==false), last_lfg_dungeon_id can reset to 0, and a bot's
-            // LFGMgr per-player state can read != LFG_STATE_DUNGEON after a deferred
-            // proposal accept. Live 2026-06-27: Dungmage hit all-three-false, never
-            // armed dungeon-run mode, ran the open-world QUEST PICKER at the entrance
-            // the entire run, and stranded the whole group on the cohesion gate (the
-            // others held at d2rip 304 waiting for a member that was busy questing).
-            // Any bot GROUPED inside a 5-man/raid instance is, by definition, on this
-            // run: arm it (|| in_instance — true throughout this block). Still
-            // edge-triggered (prev_lfg_dungeon_auto), so a transient is_in_dungeon
-            // flicker self-heals (re-arms) yet a deliberate /run stop sticks (the edge
-            // was already consumed while mode is forced Off).
-            const bool lfg_auto = g.exists() &&
-                                  (g.is_lfg() || ai.last_lfg_dungeon_id() != 0 ||
-                                   s.lfg_in_dungeon() || in_instance);
-            if (lfg_auto && !ai.prev_lfg_dungeon_auto() &&
-                ai.dungeon_run_mode() == BotAI::DungeonRunMode::Off)
-                ai.set_dungeon_run_mode(BotAI::DungeonRunMode::Active);
-            ai.set_prev_lfg_dungeon_auto(lfg_auto);
-        }
-    }
-    else
-    {
-        if (ai.dungeon_run_mode() != BotAI::DungeonRunMode::Off)
-            ai.set_dungeon_run_mode(BotAI::DungeonRunMode::Off);
-        if (ai.prev_lfg_dungeon_auto())
-            ai.set_prev_lfg_dungeon_auto(false);
-    }
+    // Grouped players may lose the LFG flag on reload. Key both leader and
+    // follower auto-start to the instance visit, not a recurring leader check.
+    ai.update_dungeon_visit(s.is_in_dungeon() || s.raw().instance_ctx.is_in_raid,
+                            g.exists(), s.map_id(), s.raw().position.instance_id, s.published_at_ms());
 
     // ---- BG auto-activate / auto-deactivate ----
     // Mirrors the dungeon-run gate above. BGs have no group-leader
