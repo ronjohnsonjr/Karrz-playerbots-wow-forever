@@ -5,7 +5,7 @@
 // decide them a second time:
 //   1. WHICH enemy every DPS bot attacks: the kill order, one enemy at a time, the same one for everybody.
 //   2. WHEN the DPS start: a fixed wait after the fight begins, then no threat holds at all.
-// The owner's skull (else cross) always wins over the script's pick.
+// The owner's skull (else cross, unless skullOnly) always wins over the script's pick.
 // Pure functions only (no world access), so tests/game/ClassicRaidFightScript.cpp covers them.
 
 #pragma once
@@ -81,7 +81,7 @@ struct Enemy
     bool eligible = false;     // alive, engaged, not crowd-controlled or reflecting, not forbidden for this bot
 };
 
-// The enemy every DPS bot attacks now, 0 = none (the generic rules pick).
+// The enemy every DPS bot attacks now, 0 = none (wait on skullOnly fights, otherwise the generic rules pick).
 //   ownerMark: the owner's skull or cross, when it is an eligible enemy it wins.
 //   previous : last pick, kept while it is still eligible and still the best rank (no flip-flop between two equal Protectors).
 // Lowest rank first; inside a rank the most hurt one (finish what was started), then the lowest guid.

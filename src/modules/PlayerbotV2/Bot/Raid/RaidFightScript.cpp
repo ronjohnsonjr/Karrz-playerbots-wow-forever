@@ -122,7 +122,7 @@ void ApplyFightScript(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& order
             e.guid = enemy->GetGUID().GetCounter();
             e.entry = enemy->GetEntry();
             e.hpPct = enemy->GetHealthPct();
-            bool const forbidden = std::find(o.forbidden_targets.begin(), o.forbidden_targets.end(), enemy->GetGUID()) != o.forbidden_targets.end();
+            bool const forbidden = o.forbids(enemy->GetGUID());
             Creature const* c = enemy->ToCreature();
             e.eligible = enemy->IsAlive() && !forbidden && !(c && c->IsInEvadeMode());
             view.push_back(e);
@@ -133,25 +133,18 @@ void ApplyFightScript(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& order
         for (Unit* enemy : mine)
             if (pick && enemy->GetGUID().GetCounter() == pick)
                 focus = enemy->GetGUID();
-        if (focus.IsEmpty())
-        {
-            // The skull carries a shield this bot must not strike (Damage Shield for melee, Magic Reflection for casters): it stands, the
-            // generic pickers would start an attack on the skull each tick and every swing is reflected.
-            if (fight->skullOnly && !ownerMark.IsEmpty() &&
-                std::find(o.forbidden_targets.begin(), o.forbidden_targets.end(), ownerMark) != o.forbidden_targets.end())
-            {
-                o.script_owns = true;
-                o.script_focus = ownerMark;
-                o.hold_target = ownerMark;
-            }
-            continue;   // nothing the script can name for this bot: the generic rules keep it
-        }
+        if (focus.IsEmpty() && !fight->skullOnly)
+            continue;
 
+        // Majordomo still owns the order without an eligible skull. Clear the generic fallback
+        // and wait, including when this bot cannot strike the marked add through its shield.
         o.script_owns = true;
         o.script_focus = focus;
         o.fallback_target = focus;
         // The one hold of a scripted fight: the start wait. No threat ratio, no over-threat release clocks.
         o.hold_target = wait ? focus : ObjectGuid::Empty;
+        if (focus.IsEmpty())
+            continue;
         chosen = focus;
         ++dps;
     }

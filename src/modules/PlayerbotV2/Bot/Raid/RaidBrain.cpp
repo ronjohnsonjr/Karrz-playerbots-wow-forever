@@ -2737,23 +2737,14 @@ void PublishTargets(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& orders,
         }
         return 1;
     };
-    // The shield that keeps this member off an enemy, by role (ShieldRules.h): a melee DPS off a Damage Shield, a caster off Magic Reflection.
-    auto const shieldForbids = [&](Member const& m, Unit* enemy)
-    {
-        bool const melee = Matches(Who::Melee, m, plan.mainTank);
-        bool const caster = Matches(Who::Caster, m, plan.mainTank);
-        if (!melee && !caster)
-            return false;
-        auto const in = [&](std::vector<ObjectGuid> const& v) { return std::find(v.begin(), v.end(), enemy->GetGUID()) != v.end(); };
-        return (melee && in(forbiddenMelee)) || (caster && in(forbiddenCasters));
-    };
-    auto const bestFor = [&](Member const& m) -> Unit*
+    // Check this member's full exclusion list, including tank swaps and enemies across Gothik's gate.
+    auto const bestFor = [&](Member const& m, RaidOrder const& o) -> Unit*
     {
         Unit* best = nullptr;
         int bestPriority = 0;
         for (Unit* enemy : candidates)
         {
-            if (shieldForbids(m, enemy))
+            if (o.forbids(enemy->GetGUID()))
                 continue;
             int const priority = priorityFor(m, enemy);
             if (priority < 0)
@@ -2787,6 +2778,8 @@ void PublishTargets(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& orders,
                     for (Unit* enemy : plan.enemies)
                         if (enemy->GetEntry() == rule.enemy)
                             o.forbidden_targets.push_back(enemy->GetGUID());
+        if (o.forbids(o.fallback_target))
+            o.fallback_target = ObjectGuid::Empty;
         if (!m.tank && !m.healer)
         {
             // A DPS with no target goes to the raid's kill focus (the owner's skull / cross) before any rule's pick: nothing here
@@ -2795,10 +2788,10 @@ void PublishTargets(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& orders,
             Unit* pick = nullptr;
             if (!focus.IsEmpty())
                 for (Unit* enemy : candidates)
-                    if (enemy->GetGUID() == focus && !shieldForbids(m, enemy))
+                    if (enemy->GetGUID() == focus && !o.forbids(focus))
                         pick = enemy;
             if (!pick)
-                pick = bestFor(m);
+                pick = bestFor(m, o);
             if (pick)
                 o.fallback_target = pick->GetGUID();
         }
@@ -2808,12 +2801,12 @@ void PublishTargets(Plan& plan, std::unordered_map<uint64_t, RaidOrder>& orders,
             // target (the whelps, Priority) so they do not reach the healers. The main tank keeps its enemy while it is on the ground.
             Unit* victim = m.p->GetVictim();
             bool const airborne = victim && victim->IsFlying();
-            if (m.p != plan.mainTank || airborne || !victim)
-                if (Unit* best = bestFor(m))
-                    if (!best->IsFlying())
-                        o.tank_fallback_target = best->GetGUID();
             if (airborne)
                 o.forbidden_targets.push_back(victim->GetGUID());
+            if (m.p != plan.mainTank || airborne || !victim)
+                if (Unit* best = bestFor(m, o))
+                    if (!best->IsFlying())
+                        o.tank_fallback_target = best->GetGUID();
         }
     }
 }
