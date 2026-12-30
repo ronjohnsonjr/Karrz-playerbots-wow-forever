@@ -10,6 +10,7 @@
 #pragma once
 
 #include "ObjectGuid.h"
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -43,11 +44,16 @@ struct RaidOrder
     // (non-tanks), crowd-controlled adds, Majordomo's reflecting adds, the
     // swap enemy for a tank that carries its debuff.
     std::vector<ObjectGuid> forbidden_targets;
+    bool forbids(ObjectGuid const& target) const
+    {
+        return !target.IsEmpty() && std::find(forbidden_targets.begin(), forbidden_targets.end(), target) != forbidden_targets.end();
+    }
+
     // Where a DPS bot goes when its victim is forbidden (empty = stop).
     ObjectGuid fallback_target;
     // Where an off-tank goes when the enemy it holds becomes forbidden (a banished add): the raid's main target, instead of
     // dropping it every tick and standing idle (MC Garr 2026-10-10: raid:drop_target was an off-tank's main rule, 0 boss damage).
-    // Unlike fallback_target it never picks a target for an idle tank, which waits for its pack mob.
+    // An idle tank whose assignment is airborne can also use this ground target.
     ObjectGuid tank_fallback_target;
 
     // Tank-first hold: a DPS bot waits on this enemy until the tank has a
@@ -80,11 +86,22 @@ struct RaidOrder
     bool hold_rotation = false;
 
     // A boss fight script (RaidFightScript.h) owns this DPS bot's target and start: the tank-first threat holds and the skull / kill-focus
-    // pickers stand down, the bot attacks script_focus (empty: the generic rules pick). Never set on tanks or healers.
+    // pickers stand down. An empty focus with script_owns set means wait for a valid skull. Never set on tanks or healers.
     bool script_owns = false;
     ObjectGuid script_focus;
     // The boss script names this bot's kill target: it wins over every generic picker (skull, kill focus, fallback).
     bool script_names_target() const { return active && script_owns && !script_focus.IsEmpty(); }
+
+    // The same restrictions apply when an assist or rotation tries to start an attack outside raid dispatch.
+    // An ordinary threat hold is per enemy. A scripted opening wait suspends all DPS.
+    bool blocks_attack(ObjectGuid const& target) const
+    {
+        if (!active || prepull)
+            return false;
+        if (script_owns && (script_focus.IsEmpty() || script_focus != target || !hold_target.IsEmpty()))
+            return true;
+        return (!hold_target.IsEmpty() && hold_target == target) || forbids(target);
+    }
 
     // Snapshot buffers are recycled: clear everything but keep the vector's capacity.
     void reset()

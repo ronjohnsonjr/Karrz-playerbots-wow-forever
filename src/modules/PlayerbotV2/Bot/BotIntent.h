@@ -15,7 +15,13 @@ namespace Playerbot {
 // ---- Combat ----
 // exact_rank: cast spell_id itself rather than the highest known rank of its
 // chain (Classic healer downranking).
-struct CastSpellIntent       { uint32 spell_id; ObjectGuid target; bool exact_rank = false; };
+struct CastSpellIntent
+{
+    uint32 spell_id;
+    ObjectGuid target;
+    bool exact_rank = false;
+    uint64 heal_aura_claim = 0;   // nonzero only for a reserved Classic HoT or shield
+};
 // Cast a spell on an Item (disenchant 13262 / prospect 31252 / mill 51005).
 // item_guid is the bag-resident item GUID.
 struct CastSpellOnItemIntent { uint32 spell_id; ObjectGuid item_guid; };

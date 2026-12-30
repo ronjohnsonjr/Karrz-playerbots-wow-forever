@@ -155,6 +155,14 @@ bool BotIntentEmitter::hold_pet(ObjectGuid target, uint8 mask)
 
 bool BotIntentEmitter::pet_attack(ObjectGuid target)
 {
+    if (school_snap_)
+    {
+        RaidOrder const& order = school_snap_->raid_order;
+        // A possessed Understudy can be ordered to tank a boss its priest must leave alone.
+        bool const commanded = !order.charm_attack.IsEmpty() && order.charm_attack == target;
+        if (!commanded && order.blocks_attack(target))
+            return false;
+    }
     if (uint8 const mask = pet_hold_mask(target))
         return hold_pet(target, mask);   // already held there: nothing pushed
     const bool pushed = emit(PetAttackIntent{target});
@@ -240,6 +248,11 @@ bool BotIntentEmitter::sync_school_hold(ObjectGuid victim)
 
 bool BotIntentEmitter::start_attack(ObjectGuid target)
 {
+    // Generic assists and target switches run outside raid dispatch. Apply its exclusions
+    // at the point of emission, without blocking taunts, purges or other spell casts.
+    if (school_snap_ && school_snap_->raid_order.blocks_attack(target))
+        return false;
+
     // Per-target lockout against the StartAttack ServerRefused loop. See
     // BotAI::kStartAttackLockoutMs. The lockout is set by the executor
     // when the API call returns ServerRefused (Player::Attack failed —
@@ -452,6 +465,11 @@ bool BotIntentEmitter::cast_imbue(uint32 spell_id, ObjectGuid item_guid)
 
 bool BotIntentEmitter::cast(uint32 spell_id, ObjectGuid target)
 {
+    return cast_with_aura_claim(spell_id, target, 0);
+}
+
+bool BotIntentEmitter::cast_with_aura_claim(uint32 spell_id, ObjectGuid target, uint64 claim)
+{
     if (ai_ && ai_->mana_break_active(GameTime::GetGameTimeMS()) && HasCastTime(spell_id))
         return false;
     // Optimistic per-spell emit dedup. The snapshot's spell_cooldowns
@@ -480,7 +498,7 @@ bool BotIntentEmitter::cast(uint32 spell_id, ObjectGuid target)
         uint32 const gcd_ms = GcdLengthMs(spell_id);
         if (gcd_ms && ai_->gcd_recently_started(now_ms))
             return false;
-        const bool pushed = emit(CastSpellIntent{spell_id, target});
+        const bool pushed = emit(CastSpellIntent{spell_id, target, false, claim});
         if (pushed)
         {
             ai_->note_cast_emitted(spell_id, now_ms);
@@ -489,7 +507,7 @@ bool BotIntentEmitter::cast(uint32 spell_id, ObjectGuid target)
         }
         return pushed;
     }
-    return emit(CastSpellIntent{spell_id, target});
+    return emit(CastSpellIntent{spell_id, target, false, claim});
 }
 
 bool BotIntentEmitter::cast_rank(uint32 spell_id, ObjectGuid target)

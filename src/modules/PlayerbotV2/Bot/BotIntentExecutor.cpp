@@ -18,6 +18,7 @@
 #include "../Diagnostics/PerfCounters.h"
 #include "BotTextMgr.h"
 #include "RezClaims.h"
+#include "../Combat/Apl/HealAuraClaims.h"
 #include "../Combat/Apl/HealClaimStore.h"
 #include "CombatManager.h"
 #include "TemporarySummon.h"
@@ -130,7 +131,14 @@ struct IntentVisitor
         if (Combat::ClassicHeal::IsRezSpell(i.spell_id))
             Combat::ClassicHeal::LogRezEffectsOnce();
         Result const r = api.cast_spell(i.spell_id, i.target, i.exact_rank);
-        if (api.last_cast_fail() != 0)
+        if (i.heal_aura_claim)
+        {
+            // A failed instant must not clear a newer refresh or an unrelated direct heal.
+            if (r != Result::Ok || api.last_cast_fail() != 0)
+                if (Player const* bp = api.player())
+                    Combat::ClassicHeal::AuraClaims().Release(bp->GetGUID().GetCounter(), i.target.GetCounter(), i.heal_aura_claim);
+        }
+        else if (api.last_cast_fail() != 0)
             if (Player const* bp = api.player())
                 Combat::ClassicHeal::ReleaseHealClaim(bp->GetGUID().GetCounter(), i.target, GameTime::GetGameTimeMS());
         if (r == Result::Ok && bot_ai)

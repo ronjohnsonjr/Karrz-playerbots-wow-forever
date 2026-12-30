@@ -18,6 +18,7 @@
 #include "tc_catch2.h"
 
 #include "../../src/modules/PlayerbotV2/Bot/ClassicHealCover.h"
+#include "../../src/modules/PlayerbotV2/Combat/Apl/HealAuraClaims.h"
 #include "../../src/modules/PlayerbotV2/Combat/Apl/HealClaimStore.h"
 
 using namespace Playerbot::Combat::ClassicHeal;
@@ -89,6 +90,30 @@ TEST_CASE("Power Word: Shield is claimed for Weakened Soul's 15 seconds", "[Clas
     CHECK(ShieldClaimFresh(1000, 1200));
     CHECK(ShieldClaimFresh(1000, 15999));
     CHECK_FALSE(ShieldClaimFresh(1000, 16000));
+}
+
+TEST_CASE("A rejected shield leaves the target free and a competing priest cannot enqueue twice", "[ClassicHealCover]")
+{
+    HealAuraClaims book;
+    CHECK_FALSE(book.TryEmit(42, 7, kShieldFamily, false, 1000, [](uint64) { return false; }));
+    CHECK(book.TryEmit(43, 7, kShieldFamily, false, 1000, [](uint64) { return true; }));
+    bool sent = false;
+    CHECK_FALSE(book.TryEmit(42, 7, kShieldFamily, false, 1001, [&](uint64) { sent = true; return true; }));
+    CHECK_FALSE(sent);
+}
+
+TEST_CASE("A HoT sweep keeps live shields and releases expired HoTs for the same patient", "[ClassicHealCover]")
+{
+    HealAuraClaims book;
+    auto const submit = [](uint64) { return true; };
+    CHECK(book.TryEmit(42, 7, kShieldFamily, false, 1000, submit));
+    CHECK(book.TryEmit(42, 7, 139, false, 1000, submit));
+    CHECK(book.ClaimedByOther(43, 7, 774, false, 1100));
+    CHECK_FALSE(book.ClaimedByOther(43, 7, 774, true, 1100));
+    CHECK(book.TryEmit(43, 8, 139, false, 13000, submit));
+    CHECK_FALSE(book.ClaimedByOther(43, 7, 139, false, 13000));
+    CHECK(book.ClaimedByOther(43, 7, kShieldFamily, false, 15999));
+    CHECK_FALSE(book.ClaimedByOther(43, 7, kShieldFamily, false, 16000));
 }
 
 // MC Magmadar 2026-10-10: feared healers' refused heals left claims, and the claim amounts shrank what the others saw in flight.

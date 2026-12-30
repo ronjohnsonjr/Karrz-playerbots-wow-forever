@@ -69,6 +69,8 @@ public:
     // When ai_ is null (e.g. test harness with no per-bot state) the
     // dedup is a no-op and the emit always pushes.
     bool cast(uint32 spell_id, ObjectGuid target = ObjectGuid::Empty);
+    // Carry a reservation through the same spell gates so a refused HoT or shield can release it.
+    bool cast_with_aura_claim(uint32 spell_id, ObjectGuid target, uint64 claim);
     // Cast this exact rank of a ranked spell (Classic downranking); cast()
     // casts the highest rank the bot knows.
     bool cast_rank(uint32 spell_id, ObjectGuid target);

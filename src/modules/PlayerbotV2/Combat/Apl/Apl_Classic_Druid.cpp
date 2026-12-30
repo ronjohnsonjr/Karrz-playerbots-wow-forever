@@ -710,8 +710,7 @@ bool ShouldRejuvenation(ApPredicateContext const& ctx)
 void DoRejuvenation(ApPredicateContext const& ctx, BotIntentEmitter& e)
 {
     ObjectGuid const t = LowestFriendOrSelf(ctx).guid;
-    if (e.cast(REJUVENATION, t))
-        ClassicHeal::NoteHotCast(ctx.bot, t, REJUVENATION);
+    ClassicHeal::EmitHot(ctx.bot, ctx.group, e, t, REJUVENATION);
 }
 
 // Innervate (the owner's fixed trigger: mana below AiPlayerbot.LowMana): the
